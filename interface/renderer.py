@@ -6,11 +6,11 @@ blocks the engine: it reads the latest snapshot, converts the camera frame only
 when a new one has arrived (resized with OpenCV first, which is far cheaper
 than scaling a full-resolution Pygame surface), and draws vector graphics.
 
-Layout (Phase 2):
+Layout:
     ┌ top bar: logo · camera / hands / MIDI status · mode ─────────────────────┐
-    │ stage: RGB pad grid + hand cursors         │ side: camera picture-in-   │
-    │                                            │ picture · hand cards · hit  │
-    │                                            │ log · performance stats     │
+    │ stage: webcam (cropped around the play     │ side: hand cards · event   │
+    │ area) with the RGB pads overlaid exactly   │ log · performance stats    │
+    │ on the play area, skeletons + cursors      │                            │
     └ bottom bar: keyboard shortcuts ──────────────────────────────────────────┘
 """
 
@@ -29,9 +29,6 @@ from interface import theme
 from utils.geometry import fit_rect
 from vision.gesture_recognition import classify_pose
 from vision.landmark_processor import FINGERS, FINGERTIPS, HAND_CONNECTIONS, INDEX_TIP, THUMB_TIP, Hand
-
-PAD_GAP = 12
-
 
 @dataclass
 class ViewState:
@@ -78,7 +75,7 @@ class Renderer:
         row = min(int((pos[1] - g.y) / g.h * rows), rows - 1)
         return row * cols + col
 
-    def draw(self, snap: EngineSnapshot, pads: tuple[PadView, ...]) -> None:
+    def draw(self, snap: EngineSnapshot, pads: tuple[PadView, ...], midi_status: tuple[str, str] = ("off", "MIDI OFF")) -> None:
         s = self.screen
         s.fill(theme.BG)
         W, H = s.get_size()
@@ -89,7 +86,7 @@ class Renderer:
             W - side_w - theme.PAD * (3 if side_w else 2),
             H - theme.TOP_BAR_H - theme.BOTTOM_BAR_H - theme.PAD,
         )
-        self._draw_top_bar(snap, W)
+        self._draw_top_bar(snap, W, midi_status)
         self._draw_grid(snap, pads, stage)
         if side_w:
             self._draw_side(snap, pygame.Rect(stage.right + theme.PAD, stage.y, side_w, stage.h))
@@ -97,7 +94,7 @@ class Renderer:
         pygame.display.flip()
 
     # -- top / bottom ----------------------------------------------------------
-    def _draw_top_bar(self, snap: EngineSnapshot, W: int) -> None:
+    def _draw_top_bar(self, snap: EngineSnapshot, W: int, midi_status: tuple[str, str]) -> None:
         f = self.fonts
         ui.text(self.screen, f.title, "AIRPAD", (theme.PAD, theme.TOP_BAR_H // 2), theme.ACCENT, anchor="midleft")
         x = theme.PAD + 100
@@ -105,59 +102,58 @@ class Renderer:
         r = ui.pill(self.screen, f.label, f"CAMERA {snap.camera_status.upper()}", (x, 12), status_color)
         n = len(snap.hands)
         r = ui.pill(self.screen, f.label, f"{n} HAND{'S' if n != 1 else ''}", (r.right + 8, 12), theme.OK if n else theme.TEXT_FAINT)
-        ui.pill(self.screen, f.label, "MIDI · PHASE 3", (r.right + 8, 12), theme.TEXT_FAINT)
+        state, label = midi_status
+        mcol = {"ok": theme.OK, "warn": theme.WARN, "error": theme.ERROR}.get(state, theme.TEXT_FAINT)
+        ui.pill(self.screen, f.label, label.upper()[:40], (r.right + 8, 12), mcol)
         mode = f"MODE  PADS {self.ccfg.rows}×{self.ccfg.cols}"
         ui.text(self.screen, f.label, mode, (W - theme.PAD, theme.TOP_BAR_H // 2), theme.TEXT_DIM, anchor="midright")
 
     def _draw_bottom_bar(self, W: int, H: int) -> None:
-        hints = "Pinch to hit · C camera   L landmarks   D stats   H swap L/R   F fullscreen   Q quit   (mouse click also plays pads)"
+        hints = "Pinch to hit · C camera  L landmarks  D stats  H swap L/R  M next MIDI port  P panic  F fullscreen  Q quit · mouse plays pads"
         ui.text(self.screen, self.fonts.label, hints, (theme.PAD, H - theme.BOTTOM_BAR_H // 2), theme.TEXT_FAINT, anchor="midleft")
 
-    # -- pad grid ----------------------------------------------------------------
+    # -- stage: camera + pad overlay ------------------------------------------------
+    def _view_crop(self) -> tuple[float, float, float, float]:
+        """Part of the camera image shown on stage: the play area plus a margin."""
+        x0, y0, x1, y1 = self.icfg.region
+        m = self.cfg.view_margin
+        return max(0.0, x0 - m), max(0.0, y0 - m), min(1.0, x1 + m), min(1.0, y1 + m)
+
     def _draw_grid(self, snap: EngineSnapshot, pads: tuple[PadView, ...], stage: pygame.Rect) -> None:
         s = self.screen
         pygame.draw.rect(s, theme.STAGE, stage, border_radius=theme.RADIUS)
-        rows, cols = self.ccfg.rows, self.ccfg.cols
-        # Grid has the play area's aspect ratio so hand movement maps 1:1 in both axes.
-        x0, y0, x1, y1 = self.icfg.region
         frame = snap.frame
-        aspect_cam = (frame.width / frame.height) if frame else 16 / 9
-        region_aspect = (x1 - x0) * aspect_cam / (y1 - y0)
-        inner = stage.inflate(-2 * theme.PAD, -2 * theme.PAD)
-        gx, gy, gw, gh = fit_rect(int(region_aspect * 1000), 1000, inner.w, inner.h)
-        grid = pygame.Rect(inner.x + gx, inner.y + gy, gw, gh)
+        fw, fh = (frame.width, frame.height) if frame else (1280, 720)
+        cx0, cy0, cx1, cy1 = self._view_crop()
+        vw, vh = (cx1 - cx0) * fw, (cy1 - cy0) * fh
+        inner = stage.inflate(-12, -12)
+        ix, iy, iw, ih = fit_rect(int(vw), int(vh), inner.w, inner.h)
+        view = pygame.Rect(inner.x + ix, inner.y + iy, iw, ih)
+
+        def to_px(nx, ny):
+            return (view.x + (nx - cx0) / (cx1 - cx0) * view.w, view.y + (ny - cy0) / (cy1 - cy0) * view.h)
+
+        # 1. Camera image (cropped to the view), full size behind the pads.
+        if frame is not None and self.view.show_camera:
+            s.blit(self._camera_surface(frame, (cx0, cy0, cx1, cy1), view.w, view.h), view)
+        elif frame is None:
+            msg = "Waiting for camera…" if snap.camera_status in ("starting", "connecting") else "Camera unavailable, retrying…"
+            ui.text(s, self.fonts.big, msg, (view.centerx, view.y + 30), theme.TEXT_DIM, anchor="midtop")
+
+        # 2. Pad grid exactly over the play area, so a pad sits where your hand is.
+        x0, y0, x1, y1 = self.icfg.region
+        gx0, gy0 = to_px(x0, y0)
+        gx1, gy1 = to_px(x1, y1)
+        grid = pygame.Rect(int(gx0), int(gy0), int(gx1 - gx0), int(gy1 - gy0))
         self.grid_rect = grid
-        cw, ch = grid.w / cols, grid.h / rows
-        flash = max(self.ccfg.hit_flash_s, 1e-3)
+        self._draw_pads(pads, grid, overlay=self.view.show_camera and frame is not None)
 
-        for p in pads:
-            rect = pygame.Rect(
-                int(grid.x + p.col * cw + PAD_GAP / 2), int(grid.y + p.row * ch + PAD_GAP / 2),
-                int(cw - PAD_GAP), int(ch - PAD_GAP),
-            )
-            k_flash = max(0.0, 1.0 - p.hit_age / flash)
-            if p.held:
-                body = p.color
-            elif p.hovered:
-                body = _scale(p.color, 0.55)
-            else:
-                body = _scale(p.color, 0.2)
-            body = _mix(body, (255, 255, 255), 0.55 * k_flash)
-            if p.held or k_flash > 0:
-                glow = pygame.Surface((rect.w + 40, rect.h + 40), pygame.SRCALPHA)
-                a = int(90 * max(k_flash, 0.6 if p.held else 0.0))
-                for i, grow in enumerate((20, 12, 6)):
-                    pygame.draw.rect(glow, (*p.color, a // (3 - i)), glow.get_rect().inflate(-(20 - grow) * 2, -(20 - grow) * 2), border_radius=18)
-                s.blit(glow, (rect.x - 20, rect.y - 20))
-            pygame.draw.rect(s, body, rect, border_radius=10)
-            if p.hovered:
-                pygame.draw.rect(s, (235, 238, 245), rect, width=2, border_radius=10)
-            label_col = theme.BG if (p.held or k_flash > 0.3) else _scale(p.color, 0.75)
-            ui.text(s, self.fonts.label, f"{note_name(p.note)}  {p.note}", (rect.x + 10, rect.bottom - 8), label_col, anchor="bottomleft")
-            if self.view.show_debug and p.hits:
-                ui.text(s, self.fonts.mono, str(p.hits), (rect.right - 8, rect.y + 6), label_col, anchor="topright")
-
-        # Hand cursors on the grid
+        # 3. Hands on top.
+        prev_clip = s.get_clip()
+        s.set_clip(view)
+        if self.view.show_landmarks:
+            for hand in snap.hands:
+                self._draw_skeleton(hand, to_px, snap.pinched)
         for hand in snap.hands:
             c = theme.HAND_COLORS.get(hand.handedness, theme.HAND_COLORS["Unknown"])
             pos = (grid.x + hand.cursor[0] * grid.w, grid.y + hand.cursor[1] * grid.h)
@@ -166,19 +162,44 @@ class Renderer:
             else:
                 pygame.draw.circle(s, c, pos, 14, 3)
                 pygame.draw.circle(s, c, pos, 4)
-            ui.text(s, self.fonts.label, hand.handedness[:1], (pos[0] + 16, pos[1] - 16), c)
+        s.set_clip(prev_clip)
+
+    def _draw_pads(self, pads: tuple[PadView, ...], grid: pygame.Rect, overlay: bool) -> None:
+        s = self.screen
+        rows, cols = self.ccfg.rows, self.ccfg.cols
+        cw, ch = grid.w / cols, grid.h / rows
+        gap = max(4, int(min(cw, ch) * 0.07))
+        flash = max(self.ccfg.hit_flash_s, 1e-3)
+        layer = pygame.Surface(grid.size, pygame.SRCALPHA)
+        for p in pads:
+            rect = pygame.Rect(int(p.col * cw + gap / 2), int(p.row * ch + gap / 2), int(cw - gap), int(ch - gap))
+            k_flash = max(0.0, 1.0 - p.hit_age / flash)
+            if p.held:
+                body, alpha = p.color, 235
+            elif p.hovered:
+                body, alpha = _scale(p.color, 0.8), 150
+            else:
+                body, alpha = _scale(p.color, 0.45 if overlay else 0.2), 70 if overlay else 255
+            body = _mix(body, (255, 255, 255), 0.55 * k_flash)
+            alpha = int(alpha + (255 - alpha) * k_flash)
+            pygame.draw.rect(layer, (*body, alpha), rect, border_radius=10)
+            edge_a = 255 if p.hovered else (110 if overlay else 0)
+            if edge_a:
+                pygame.draw.rect(layer, (*(_mix(p.color, (255, 255, 255), 0.6) if p.hovered else p.color), edge_a), rect,
+                                 width=2, border_radius=10)
+        s.blit(layer, grid.topleft)
+        for p in pads:
+            rect = pygame.Rect(int(grid.x + p.col * cw + gap / 2), int(grid.y + p.row * ch + gap / 2), int(cw - gap), int(ch - gap))
+            k_flash = max(0.0, 1.0 - p.hit_age / flash)
+            bright = p.held or k_flash > 0.3
+            label_col = theme.BG if bright else (theme.TEXT if overlay else _scale(p.color, 0.75))
+            ui.text(s, self.fonts.label, f"{note_name(p.note)}  {p.note}", (rect.x + 9, rect.bottom - 7), label_col, anchor="bottomleft")
+            if self.view.show_debug and p.hits:
+                ui.text(s, self.fonts.mono, str(p.hits), (rect.right - 8, rect.y + 5), label_col, anchor="topright")
 
     # -- side panel --------------------------------------------------------------
     def _draw_side(self, snap: EngineSnapshot, rect: pygame.Rect) -> None:
         y = rect.y
-        # Camera picture-in-picture
-        if self.view.show_camera or self.view.show_landmarks:
-            fw, fh = (snap.frame.width, snap.frame.height) if snap.frame else (16, 9)
-            pip_h = int(rect.w * fh / fw)
-            pip = pygame.Rect(rect.x, y, rect.w, pip_h)
-            self._draw_pip(snap, pip)
-            y = pip.bottom + 12
-
         # Hand cards
         hands: dict[str, Hand] = {}
         for h in snap.hands:  # two hands with the same label still get a card each
@@ -196,35 +217,22 @@ class Renderer:
         if log_card.h > 60:
             self._hit_log(snap, log_card)
 
-    def _draw_pip(self, snap: EngineSnapshot, pip: pygame.Rect) -> None:
+    def _draw_skeleton(self, hand: Hand, to_px, pinched: frozenset) -> None:
         s = self.screen
-        pygame.draw.rect(s, theme.STAGE, pip)
-        frame = snap.frame
-        if frame is None:
-            msg = "waiting for camera…" if snap.camera_status in ("starting", "connecting") else "camera unavailable, retrying…"
-            ui.text(s, self.fonts.body, msg, pip.center, theme.TEXT_DIM, anchor="center")
-        else:
-            if self.view.show_camera:
-                s.blit(self._camera_surface(frame, pip.w, pip.h), pip)
-            x0, y0, x1, y1 = self.icfg.region
-            play = pygame.Rect(pip.x + x0 * pip.w, pip.y + y0 * pip.h, (x1 - x0) * pip.w, (y1 - y0) * pip.h)
-            pygame.draw.rect(s, theme.ACCENT, play, width=1, border_radius=4)
-            if self.view.show_landmarks:
-                for hand in snap.hands:
-                    self._draw_skeleton(hand, pip, snap.pinched)
-        pygame.draw.rect(s, theme.PANEL_EDGE, pip, width=1)
-
-    def _draw_skeleton(self, hand: Hand, rect: pygame.Rect, pinched: frozenset) -> None:
-        s = self.screen
-        pts = np.column_stack((rect.x + hand.landmarks[:, 0] * rect.w, rect.y + hand.landmarks[:, 1] * rect.h)).astype(int)
+        pts = np.array([to_px(x, y) for x, y in hand.landmarks[:, :2]]).astype(int)
         color = theme.HAND_COLORS.get(hand.handedness, theme.HAND_COLORS["Unknown"])
         for a, b in HAND_CONNECTIONS:
-            pygame.draw.line(s, color, pts[a], pts[b], 2)
+            pygame.draw.line(s, color, pts[a], pts[b], 3)
+        for i, p in enumerate(pts):
+            if i not in FINGERTIPS.values():
+                pygame.draw.circle(s, theme.BONE, p, 3)
         for finger in FINGERS:
             p = pts[FINGERTIPS[finger]]
-            pygame.draw.circle(s, theme.FINGER_COLORS[finger], p, 4 if hand.fingers_extended[finger] else 3, 0 if hand.fingers_extended[finger] else 1)
+            on = hand.fingers_extended[finger]
+            pygame.draw.circle(s, theme.FINGER_COLORS[finger], p, 7 if on else 6, 0 if on else 2)
         on = hand.id in pinched
-        pygame.draw.line(s, theme.ACCENT if on else theme.TEXT_FAINT, pts[THUMB_TIP], pts[INDEX_TIP], 3 if on else 1)
+        pygame.draw.line(s, theme.ACCENT if on else theme.TEXT_FAINT, pts[THUMB_TIP], pts[INDEX_TIP], 4 if on else 1)
+        ui.text(s, self.fonts.label, hand.handedness.upper(), (pts[0][0], pts[0][1] + 12), color, anchor="midtop")
 
     def _hand_card(self, side: str, hand: Hand | None, snap: EngineSnapshot, card: pygame.Rect) -> None:
         f, s = self.fonts, self.screen
@@ -286,10 +294,12 @@ class Renderer:
                 ui.text(s, f.mono, line, (card.x + 14, card.bottom - stats_h + i * 17), theme.TEXT_DIM)
 
     # -- helpers -------------------------------------------------------------------
-    def _camera_surface(self, frame, w: int, h: int) -> pygame.Surface:
-        key = (frame.index, w, h, self.cfg.camera_brightness)
+    def _camera_surface(self, frame, crop, w: int, h: int) -> pygame.Surface:
+        key = (frame.index, crop, w, h, self.cfg.camera_brightness)
         if self._cam_key != key or self._cam_surface is None:
-            img = cv2.resize(frame.image, (w, h), interpolation=cv2.INTER_AREA)
+            fh, fw = frame.image.shape[:2]
+            x0, y0, x1, y1 = (int(crop[0] * fw), int(crop[1] * fh), int(crop[2] * fw), int(crop[3] * fh))
+            img = cv2.resize(frame.image[y0:y1, x0:x1], (w, h), interpolation=cv2.INTER_LINEAR)
             if self.cfg.camera_brightness < 255:
                 img = cv2.convertScaleAbs(img, alpha=self.cfg.camera_brightness / 255.0)
             rgb = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)

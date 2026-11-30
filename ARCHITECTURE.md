@@ -164,7 +164,7 @@ Extra details:
 |---|---|---|
 | **1. Hand tracking** ✓ | Camera thread, MediaPipe tracker, smoothing, hand features, instrument-style view, self-check tool, tests | Both hands tracked smoothly; measured fps and latency numbers |
 | **2. Pad grid** ✓ | 4 × 4 grid, cursor → pad mapping, pinch state machine, hover + hit feedback | Pinch triggers exactly one hit per pinch, on the intended pad |
-| **3. MIDI** | MIDI engine, port selection, Note On/Off, stuck-note safety, loopMIDI setup | A Drum Rack in Ableton plays from pinches; no stuck notes on exit or hand loss |
+| **3. MIDI** ✓ | MIDI engine, port selection, Note On/Off, stuck-note safety, loopMIDI setup | A Drum Rack in Ableton plays from pinches; no stuck notes on exit or hand loss |
 | **4. Full controller** | 8 × 8 RGB grid, 8 touch strips (CC), Drum + Note modes, scales/octaves, two-finger mode switch, mapping JSON | Play a melody in a scale; strips move mapped Ableton parameters |
 | **5. Step sequencer** | 8 × 8 step grid, clock thread, tempo, play/stop/clear, playhead | Program a beat that stays in time against Ableton's metronome |
 | **6. Advanced interaction** | Two-hand roles, velocity, virtual knobs (circular), open-palm release, calibration routine | Dynamics and knobs feel controllable; calibration improves accuracy |

@@ -3,8 +3,8 @@
 A touchless MIDI controller for Ableton Live 12, played with your hands in front of a webcam.
 Inspired by the AKAI APC64. Design and roadmap: [ARCHITECTURE.md](ARCHITECTURE.md).
 
-**Current state: Phase 2, virtual pad grid.** Point at one of 16 RGB pads and pinch to hit it; both hands
-can play. Pads light up on hover and flash on hit, and every hit is logged with its latency. No MIDI yet (Phase 3).
+**Current state: Phase 3, MIDI.** 16 RGB pads overlaid on your webcam image; point and pinch to hit them with
+either hand. Every hit is sent to Ableton Live as MIDI Note On / Note Off, and no note can stay stuck.
 
 ---
 
@@ -26,7 +26,7 @@ can play. Pads light up on hover and flash on hit, and every hit is logged with 
 3. The hand model (`models/hand_landmarker.task`, 7.8 MB) downloads automatically on first run.
    If your network blocks it, download it from the URL in `config.py` (`TrackingConfig.model_url`) and save it in `models/`.
 
-### Dependencies (Phase 1)
+### Dependencies
 
 | Package | Why |
 |---|---|
@@ -34,10 +34,11 @@ can play. Pads light up on hover and flash on hit, and every hit is logged with 
 | `opencv-python` | webcam capture, image resize/colour conversion |
 | `numpy` | landmark maths and smoothing |
 | `pygame` | window, rendering, keyboard; later also the Windows MIDI fallback backend |
+| `mido` | MIDI messages and ports |
 | `pytest` | unit tests |
 
-`mido` and `python-rtmidi` are added in Phase 3. Note: python-rtmidi has no Python 3.13 wheel for Windows yet,
-so on Windows AirPad will use Mido's PortMidi backend inside Pygame by default (no extra install), plus loopMIDI as the port Ableton sees. Details in ARCHITECTURE.md §1.
+`python-rtmidi` is optional: it has no Python 3.13 wheel for Windows yet, so on Windows AirPad uses Mido's PortMidi
+backend inside Pygame (no extra install), plus loopMIDI as the port Ableton sees. Details in ARCHITECTURE.md §1.
 
 ---
 
@@ -50,12 +51,15 @@ python main.py --list-cameras    # find your webcam index if 0 is not the right 
 python main.py --camera 1        # use another webcam
 python main.py --backend msmf    # try Media Foundation if DirectShow misbehaves
 python main.py --write-config    # write config.json with every setting, then edit it
+python main.py --list-midi       # list MIDI outputs and show which one AirPad will use
+python main.py --midi-port "loopMIDI Port"   # prefer a specific output
+python tools\midi_test.py        # send a test pattern to Ableton, no camera needed
 ```
 
 Play: point your index finger at a pad (it lights up with a white outline), then **pinch thumb and index** to hit it.
 Hold the pinch to hold the pad, open your fingers to release. Clicking a pad with the mouse also plays it.
 
-Keys: **C** webcam image on/off · **L** landmarks on/off · **D** debug stats · **H** swap Left/Right labels · **F** fullscreen · **Q / Esc** quit.
+Keys: **M** next MIDI output port · **P** MIDI panic (all notes off) · **C** webcam image on/off · **L** landmarks on/off · **D** debug stats · **H** swap Left/Right labels · **F** fullscreen · **Q / Esc** quit.
 
 ### Configuration
 
@@ -78,6 +82,12 @@ Every setting has a default in `config.py`. To change one, run `python main.py -
 | `controller.rows` / `cols` | 4 / 4 | grid size (becomes 8×8 in Phase 4) |
 | `controller.base_note` | 36 | bottom-left pad note (C1, Ableton Drum Rack layout) |
 | `controller.notes` | [] | optional explicit note list, row by row from the top-left |
+| `midi.output_names` | AirPad, loopMIDI, Loopback | output port used: first one whose name contains one of these |
+| `midi.pad_channel` | 1 | MIDI channel of the pads (1-16) |
+| `midi.backend` | auto | `rtmidi` if installed, else `pygame` (PortMidi) |
+| `midi.note_off_mode` | note_off | or `velocity_zero` (Note On with velocity 0) |
+| `ui.view_margin` | 0.06 | how much camera image is shown around the play area (smaller = bigger pads) |
+| `ui.camera_brightness` | 130 | dims the webcam so the pads stay readable (255 = full brightness) |
 
 ---
 
@@ -87,10 +97,11 @@ Every setting has a default in `config.py`. To change one, run `python main.py -
 python -m pytest
 ```
 
-60 unit tests cover smoothing, geometry, configuration, hand identity, handedness voting, hand features,
+71 unit tests cover smoothing, geometry, configuration, hand identity, handedness voting, hand features,
 the pinch state machine (flicker, shaky releases, hands entering already pinched, tracking dropouts, look-back
 targeting), the pad grid (layout, sticky hover, press/release ownership) and an end-to-end engine run where one
-synthetic pinch must produce exactly one Note On and one Note Off. No camera needed.
+synthetic pinch must produce exactly one Note On and one Note Off, plus the MIDI engine (port matching, retrigger,
+stuck-note panic on exit, reconnect after the port disappears) with a fake port. No camera or MIDI device needed.
 
 ---
 
@@ -156,7 +167,59 @@ Please send back the output of `verify_install.py` (fps, inference, latency) and
 Please tell me how many of the 20 pinches registered correctly, whether any hit landed on the wrong pad, and what
 pinch values the meter shows for your relaxed hand and for a light pinch. That decides whether we tune the thresholds before MIDI.
 
+## Phase 3: MIDI into Ableton Live 12
+
+### One-time setup (Windows)
+
+1. **Install loopMIDI** (free, by Tobias Erichsen: tobias-erichsen.de > Software > loopMIDI). Start it, type
+   `AirPad` in "New port-name" and click **+**. Leave loopMIDI running (it can start with Windows).
+   *Alternative on Windows 11 with Windows MIDI Services:* its built-in loopback ports also work (AirPad matches "Loopback").
+2. `pip install -r requirements.txt` (adds `mido`).
+3. Check the port: `python main.py --list-midi` should say `AirPad would use: AirPad`.
+4. **Ableton Live 12**: *Options > Settings > Link, Tempo & MIDI*. Under MIDI Ports, find **In: AirPad** and turn
+   **Track** on (Remote too if you later want to MIDI-map things). Leave **Out: AirPad** off, so Ableton does not
+   send MIDI back into the same port.
+5. Create a MIDI track, drop a **Drum Rack** kit on it (e.g. *Core 808 Kit* from the browser's Drums), set
+   *MIDI From* to **AirPad** (or All Ins) and *Monitor* to **In** (or arm the track).
+6. *Settings > Audio*: driver type **ASIO** (your interface's driver, or ASIO4ALL) and a buffer of **128-256 samples**
+   so the audio side adds only a few milliseconds.
+
+### Test
+
+1. `python tools\midi_test.py`: Ableton plays the 16 pad notes one by one and then two bars of beat. If this works,
+   MIDI is set up correctly.
+2. `python main.py`: the top bar shows a green **MIDI AIRPAD** pill. Pinch the pads: the Drum Rack pads light up in
+   Ableton and play. Bottom-left pad = C1 (36) = first Drum Rack pad, matching Ableton's own layout.
+
+### What was built
+
+* **`midi/midi_engine.py`**: opens the output by name and keeps retrying every 2 s, so it does not matter whether
+  loopMIDI/Ableton start before or after AirPad, or restart. Sends Note On/Off and CC immediately from the tracking
+  thread (the event log's ms value is now frame arrival → MIDI sent). Every sounding note is tracked: re-hitting a
+  sounding pad sends Note Off first, and on exit, port loss, **P** (panic) or a crash, held notes get Note Off and each
+  used channel gets All Notes Off (CC 123).
+* **`midi/midi_devices.py`**: picks the backend (python-rtmidi if installed, otherwise PortMidi via pygame), lists
+  ports, matches them by name, and creates a virtual "AirPad" port on macOS/Linux.
+* **`midi/midi_mapping.py`**: pad events → notes on the configured channel (grows into the full mapping system in Phase 4).
+* **UI**: the pads are drawn over a larger, cropped webcam image, exactly on the play area. Top bar shows the MIDI port
+  status; **M** switches to the next output port.
+* **`tools/midi_test.py`**: camera-free MIDI check.
+
+### Phase 3 testing checklist
+
+1. `midi_test.py` plays in Ableton (notes, then the beat).
+2. Each pinch plays exactly one drum hit; holding a pinch on a sustained sound (e.g. a Simpler sample in Gate/Classic
+   mode) holds it, opening your fingers stops it.
+3. Hold a pinch and pull your hand out of view: the sound stops.
+4. Hold a pinch and press **Q**: AirPad closes and nothing keeps sounding in Ableton.
+5. Close loopMIDI's port (or restart loopMIDI) while AirPad runs: the pill turns yellow/red, then green again after it comes back.
+6. Read the ms values in the event log while drumming: that is camera-frame → MIDI latency. Tell me roughly what you see.
+
 ## Troubleshooting
+
+* **MIDI NO PORT**: loopMIDI is not running or has no port; create one named `AirPad`. `python main.py --list-midi` shows what AirPad sees.
+* **Ableton gets nothing**: in Settings, *In: AirPad* needs Track on; the track's MIDI From must be AirPad or All Ins, and the track must be armed or monitoring In.
+* **Notes play twice / loopMIDI shows a red mute**: Ableton's *Out: AirPad* is on, which makes a feedback loop. Turn it off.
 
 * **Pinch fires too easily / not at all**: watch the pinch value on your hand card. Set `interaction.pinch_on` a bit above what a light pinch reads and `pinch_off` a bit below your relaxed hand, in `config.json`.
 

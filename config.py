@@ -134,6 +134,27 @@ class ControllerConfig:
 
 
 @dataclass
+class MidiConfig:
+    # "auto": python-rtmidi if installed, otherwise PortMidi via pygame.midi
+    # (no extra install; the default on Windows + Python 3.13).
+    backend: str = "auto"
+    # Output port to use: the first available port whose name contains one of
+    # these (case-insensitive). On Windows create a loopMIDI port named
+    # "AirPad"; Windows MIDI Services loopback ports also match.
+    output_names: tuple[str, ...] = ("AirPad", "loopMIDI", "Loopback")
+    # macOS/Linux with python-rtmidi: create a virtual port with this name
+    # when no matching port exists (Ableton then sees "AirPad" directly).
+    virtual_port_name: str = "AirPad"
+    use_virtual_port: bool = True
+    # MIDI channel for the pads, 1-16 as shown in Ableton.
+    pad_channel: int = 1
+    # "note_off" sends real Note Off messages; "velocity_zero" sends Note On
+    # with velocity 0 (some devices prefer it).
+    note_off_mode: str = "note_off"
+    reconnect_interval_s: float = 2.0
+
+
+@dataclass
 class UIConfig:
     window_width: int = 1280
     window_height: int = 760
@@ -142,8 +163,11 @@ class UIConfig:
     show_camera: bool = True
     show_landmarks: bool = True
     show_debug: bool = True
-    # 0-255; dims the webcam image so the instrument graphics stay readable.
-    camera_brightness: int = 150
+    # 0-255; dims the webcam image so the pads overlaid on it stay readable.
+    camera_brightness: int = 130
+    # How much of the camera image around the play area is shown (normalized
+    # units). Smaller = bigger pads and camera; 0 = only the play area.
+    view_margin: float = 0.06
 
 
 @dataclass
@@ -153,6 +177,7 @@ class AppConfig:
     smoothing: SmoothingConfig = field(default_factory=SmoothingConfig)
     interaction: InteractionConfig = field(default_factory=InteractionConfig)
     controller: ControllerConfig = field(default_factory=ControllerConfig)
+    midi: MidiConfig = field(default_factory=MidiConfig)
     ui: UIConfig = field(default_factory=UIConfig)
     log_level: str = "INFO"
 
@@ -183,6 +208,8 @@ def _apply_overrides(target: Any, overrides: dict[str, Any], prefix: str = "") -
                 raise ValueError(f"Config '{name}' must be a list")
             if not current:  # variable-length list (e.g. note maps): ints
                 setattr(target, key, tuple(int(v) for v in value))
+            elif isinstance(current[0], str):  # variable-length list of names
+                setattr(target, key, tuple(str(v) for v in value))
             elif len(value) != len(current):
                 raise ValueError(f"Config '{name}' must be a list of {len(current)} values")
             else:

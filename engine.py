@@ -92,14 +92,15 @@ class Engine:
 
     # -- controller I/O -------------------------------------------------------
     def _emit(self, events: list[PadEvent], frame_ts: float | None) -> None:
-        now = time.perf_counter()
         for ev in events:
             for listener in self.pad_listeners:
                 try:
                     listener(ev)
                 except Exception:
                     log.exception("Pad listener failed")
-            latency = (now - frame_ts) * 1000.0 if frame_ts is not None else 0.0
+            # Measured after the listeners ran, so with MIDI attached this is
+            # frame arrival -> MIDI message sent.
+            latency = (time.perf_counter() - frame_ts) * 1000.0 if frame_ts is not None else 0.0
             with self._recent_lock:
                 self._recent.appendleft((ev, latency))
 
