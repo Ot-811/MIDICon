@@ -32,6 +32,11 @@ PAGE_UP, PAGE_DOWN, PAGE_LEFT, PAGE_RIGHT = 88, 89, 90, 91
 
 NONE, STOPPED, PLAYING, TRIGGERED, RECORDING, SLOT_TRIGGERED, EMPTY = 0, 1, 2, 3, 4, 5, 6
 FULL_RESEND_EVERY = 50  # update_display calls (~5 s)
+# AirPad sends every command at velocity 127. Our own feedback notes carry a
+# state (0-6) as velocity, so anything below this is an echo of our output
+# (Control Surface Output set to the same loopMIDI port as Input) and must
+# never be treated as a command, or Live would launch/stop clips on its own.
+COMMAND_MIN_VELOCITY = 100
 
 
 class AirPad(object):
@@ -41,6 +46,7 @@ class AirPad(object):
         self._scene_offset = 0
         self._cache = {}
         self._calls = 0
+        self._echo_warned = False
         self._update_highlight()
         self.log("AirPad control surface loaded")
         self._c.show_message("AirPad connected")
@@ -106,6 +112,12 @@ class AirPad(object):
             return
         status, note, velocity = midi_bytes
         if status != (NOTE_ON | CH) or velocity == 0:
+            return
+        if velocity < COMMAND_MIN_VELOCITY:
+            if not self._echo_warned:
+                self._echo_warned = True
+                self.log("ignoring echoed feedback; set the Control Surface Output to 'AirPad Return', not 'AirPad'")
+                self._c.show_message("AirPad: set Control Surface Output to 'AirPad Return' (MIDI is looping back)")
             return
         try:
             self._handle(note)

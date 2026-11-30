@@ -307,6 +307,7 @@ counter follows Live exactly. Without it, AirPad runs its own clock (**INT**, 12
 * **MIDI NO PORT**: loopMIDI is not running or has no port; create one named `AirPad`. `python main.py --list-midi` shows what AirPad sees.
 * **Ableton gets nothing**: in Settings, *In: AirPad* needs Track on; the track's MIDI From must be AirPad or All Ins, and the track must be armed or monitoring In.
 * **Notes play twice / loopMIDI shows a red mute**: Ableton's *Out: AirPad* or *In: AirPad Return* is on, which makes a feedback loop. Turn them off.
+* **Live plays/stops clips or the transport on its own (even with AirPad closed)**: the Control Surface *Output* is set to *AirPad* (the same loopMIDI port as its Input), so the script's feedback loops back in as commands. Set Output to *AirPad Return*. Since the 2026-11-30 update the script ignores such echoes and shows "MIDI is looping back" in Live's status bar instead.
 * **"AirPad" missing from Live's Control Surface list**: the folder must be `...\User Library\Remote Scripts\AirPad\` containing `__init__.py` and `AirPad.py` directly; restart Live. Errors from the script are in Live's `Log.txt` (`%AppData%\Ableton\Live 12.x.x\Preferences\Log.txt`, search for "AirPad").
 * **NO LIVE SET in session mode**: Control Surface Output must be *AirPad Return*, and AirPad must find that port (`python main.py --list-midi`). Start loopMIDI before Ableton and AirPad.
 * **Top bar stays INT while Live plays**: turn Sync on for *Out: AirPad Return* in Live's MIDI settings.
