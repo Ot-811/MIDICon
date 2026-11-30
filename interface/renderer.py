@@ -16,13 +16,17 @@ Layout:
 
 from __future__ import annotations
 
+import colorsys
+import time
 from dataclasses import dataclass
 
 import cv2
 import numpy as np
 import pygame
 
-from controller.pad_grid import PadView, note_name
+from controller.controller_modes import ControllerView
+from controller.pad_grid import PadView
+from controller.touch_strips import StripView
 from engine import EngineSnapshot
 from interface import components as ui
 from interface import theme
@@ -50,6 +54,7 @@ class Renderer:
         self.cfg = ui_cfg
         self.icfg = interaction_cfg
         self.ccfg = controller_cfg
+        self._t0 = time.perf_counter()
         flags = pygame.FULLSCREEN if ui_cfg.fullscreen else pygame.RESIZABLE
         self.screen = pygame.display.set_mode((ui_cfg.window_width, ui_cfg.window_height), flags)
         pygame.display.set_caption("AirPad · webcam MIDI controller")
@@ -65,17 +70,14 @@ class Renderer:
     def toggle_fullscreen(self) -> None:
         pygame.display.toggle_fullscreen()
 
-    def pad_at_pixel(self, pos) -> int | None:
-        """Pad index under a mouse position (for the mouse fallback)."""
+    def surface_at_pixel(self, pos) -> tuple[float, float] | None:
+        """Mouse position -> controller-surface coords [0,1]^2 (None outside)."""
         g = self.grid_rect
         if g.w <= 0 or not g.collidepoint(pos):
             return None
-        rows, cols = self.ccfg.rows, self.ccfg.cols
-        col = min(int((pos[0] - g.x) / g.w * cols), cols - 1)
-        row = min(int((pos[1] - g.y) / g.h * rows), rows - 1)
-        return row * cols + col
+        return ((pos[0] - g.x) / g.w, (pos[1] - g.y) / g.h)
 
-    def draw(self, snap: EngineSnapshot, pads: tuple[PadView, ...], midi_status: tuple[str, str] = ("off", "MIDI OFF")) -> None:
+    def draw(self, snap: EngineSnapshot, cv: ControllerView, midi_status: tuple[str, str] = ("off", "MIDI OFF")) -> None:
         s = self.screen
         s.fill(theme.BG)
         W, H = s.get_size()
@@ -86,30 +88,45 @@ class Renderer:
             W - side_w - theme.PAD * (3 if side_w else 2),
             H - theme.TOP_BAR_H - theme.BOTTOM_BAR_H - theme.PAD,
         )
-        self._draw_top_bar(snap, W, midi_status)
-        self._draw_grid(snap, pads, stage)
+        self._draw_top_bar(snap, cv, W, midi_status)
+        self._draw_grid(snap, cv, stage)
         if side_w:
-            self._draw_side(snap, pygame.Rect(stage.right + theme.PAD, stage.y, side_w, stage.h))
-        self._draw_bottom_bar(W, H)
+            self._draw_side(snap, cv, pygame.Rect(stage.right + theme.PAD, stage.y, side_w, stage.h))
+        self._draw_bottom_bar(cv, W, H)
         pygame.display.flip()
 
     # -- top / bottom ----------------------------------------------------------
-    def _draw_top_bar(self, snap: EngineSnapshot, W: int, midi_status: tuple[str, str]) -> None:
+    def _draw_top_bar(self, snap: EngineSnapshot, cv: ControllerView, W: int, midi_status: tuple[str, str]) -> None:
         f = self.fonts
         ui.text(self.screen, f.title, "AIRPAD", (theme.PAD, theme.TOP_BAR_H // 2), theme.ACCENT, anchor="midleft")
         x = theme.PAD + 100
         status_color = {"live": theme.OK, "connecting": theme.WARN, "reconnecting": theme.WARN}.get(snap.camera_status, theme.ERROR)
-        r = ui.pill(self.screen, f.label, f"CAMERA {snap.camera_status.upper()}", (x, 12), status_color)
+        r = ui.pill(self.screen, f.label, "CAM" if snap.camera_status == "live" else f"CAM {snap.camera_status.upper()}",
+                    (x, 12), status_color)
         n = len(snap.hands)
         r = ui.pill(self.screen, f.label, f"{n} HAND{'S' if n != 1 else ''}", (r.right + 8, 12), theme.OK if n else theme.TEXT_FAINT)
         state, label = midi_status
         mcol = {"ok": theme.OK, "warn": theme.WARN, "error": theme.ERROR}.get(state, theme.TEXT_FAINT)
-        ui.pill(self.screen, f.label, label.upper()[:40], (r.right + 8, 12), mcol)
-        mode = f"MODE  PADS {self.ccfg.rows}×{self.ccfg.cols}"
-        ui.text(self.screen, f.label, mode, (W - theme.PAD, theme.TOP_BAR_H // 2), theme.TEXT_DIM, anchor="midright")
+        r = ui.pill(self.screen, f.label, label.upper()[:28], (r.right + 8, 12), mcol)
+        if cv.mode == "session":
+            r = ui.pill(self.screen, f.label, "LIVE SET" if cv.session_connected else "NO LIVE SET", (r.right + 8, 12),
+                        theme.OK if cv.session_connected else theme.WARN)
+        # Transport: tempo, source and bar.beat.16th with a beat light.
+        bar, beat, six = cv.position
+        tr = f"{cv.bpm:5.1f} BPM  {'EXT' if cv.clock_source == 'external' else 'INT'}  {bar}.{beat}.{six}"
+        tr_rect = ui.text(self.screen, f.mono, tr, (W - theme.PAD, theme.TOP_BAR_H // 2), theme.TEXT_DIM, anchor="midright")
+        lit = cv.beat_phase < 0.25
+        pygame.draw.circle(self.screen, (theme.ACCENT if beat == 1 else theme.TEXT) if lit else theme.PANEL_EDGE,
+                           (tr_rect.x - 12, tr_rect.centery), 5)
 
-    def _draw_bottom_bar(self, W: int, H: int) -> None:
-        hints = "Pinch to hit · C camera  L landmarks  D stats  H swap L/R  M next MIDI port  P panic  F fullscreen  Q quit · mouse plays pads"
+    def _draw_bottom_bar(self, cv: ControllerView, W: int, H: int) -> None:
+        mode_keys = {
+            "session": "←→↑↓ move box (Shift = page)  Space play/stop",
+            "drum": "B launch quantize  T latch",
+            "note": "↑↓ octave  ←→ key  S scale  K layout",
+            "strips": "pinch a strip, move up/down",
+        }[cv.mode]
+        hints = f"V-sign / Tab / 1-4 mode · {mode_keys} · P panic  M port  C cam  L hands  D stats  F full  Q quit"
         ui.text(self.screen, self.fonts.label, hints, (theme.PAD, H - theme.BOTTOM_BAR_H // 2), theme.TEXT_FAINT, anchor="midleft")
 
     # -- stage: camera + pad overlay ------------------------------------------------
@@ -119,7 +136,7 @@ class Renderer:
         m = self.cfg.view_margin
         return max(0.0, x0 - m), max(0.0, y0 - m), min(1.0, x1 + m), min(1.0, y1 + m)
 
-    def _draw_grid(self, snap: EngineSnapshot, pads: tuple[PadView, ...], stage: pygame.Rect) -> None:
+    def _draw_grid(self, snap: EngineSnapshot, cv: ControllerView, stage: pygame.Rect) -> None:
         s = self.screen
         pygame.draw.rect(s, theme.STAGE, stage, border_radius=theme.RADIUS)
         frame = snap.frame
@@ -146,7 +163,14 @@ class Renderer:
         gx1, gy1 = to_px(x1, y1)
         grid = pygame.Rect(int(gx0), int(gy0), int(gx1 - gx0), int(gy1 - gy0))
         self.grid_rect = grid
-        self._draw_pads(pads, grid, overlay=self.view.show_camera and frame is not None)
+        overlay = self.view.show_camera and frame is not None
+        if cv.mode == "strips":
+            self._draw_strips(cv.strips, grid, overlay)
+        else:
+            self._draw_pads(cv.pads, cv.rows, cv.cols, grid, overlay, cv.beat_phase)
+        # Mode banner above the surface
+        ui.text(s, self.fonts.title, cv.mode.upper(), (grid.x, grid.y - 8), theme.ACCENT, anchor="bottomleft")
+        ui.text(s, self.fonts.body, cv.info, (grid.x + 110, grid.y - 9), theme.TEXT, anchor="bottomleft")
 
         # 3. Hands on top.
         prev_clip = s.get_clip()
@@ -164,41 +188,75 @@ class Renderer:
                 pygame.draw.circle(s, c, pos, 4)
         s.set_clip(prev_clip)
 
-    def _draw_pads(self, pads: tuple[PadView, ...], grid: pygame.Rect, overlay: bool) -> None:
+    def _draw_pads(self, pads: tuple[PadView, ...], rows: int, cols: int, grid: pygame.Rect, overlay: bool,
+                   beat_phase: float) -> None:
         s = self.screen
-        rows, cols = self.ccfg.rows, self.ccfg.cols
         cw, ch = grid.w / cols, grid.h / rows
-        gap = max(4, int(min(cw, ch) * 0.07))
+        gap = max(3, int(min(cw, ch) * 0.08))
+        radius = max(4, int(min(cw, ch) * 0.14))
         flash = max(self.ccfg.hit_flash_s, 1e-3)
+        blink = beat_phase < 0.5  # queued pads blink with the beat
+        pulse = 0.75 + 0.25 * np.cos(beat_phase * 2 * np.pi)  # playing pads breathe with the beat
         layer = pygame.Surface(grid.size, pygame.SRCALPHA)
+        rects = []
         for p in pads:
             rect = pygame.Rect(int(p.col * cw + gap / 2), int(p.row * ch + gap / 2), int(cw - gap), int(ch - gap))
+            rects.append(rect)
             k_flash = max(0.0, 1.0 - p.hit_age / flash)
-            if p.held:
-                body, alpha = p.color, 235
+            if p.held or p.playing:
+                body, alpha = _scale(p.color, pulse if p.playing and not p.held else 1.0), 235
+            elif p.queued:
+                body, alpha = (_scale(p.color, 1.0), 220) if blink else (_scale(p.color, 0.35), 120)
             elif p.hovered:
-                body, alpha = _scale(p.color, 0.8), 150
+                body, alpha = _scale(p.color, 0.8), 160
             else:
-                body, alpha = _scale(p.color, 0.45 if overlay else 0.2), 70 if overlay else 255
-            body = _mix(body, (255, 255, 255), 0.55 * k_flash)
+                body, alpha = _scale(p.color, 0.5 if overlay else 0.3), 80 if overlay else 255
+            body = _mix(body, (255, 255, 255), 0.5 * k_flash)
             alpha = int(alpha + (255 - alpha) * k_flash)
-            pygame.draw.rect(layer, (*body, alpha), rect, border_radius=10)
-            edge_a = 255 if p.hovered else (110 if overlay else 0)
-            if edge_a:
-                pygame.draw.rect(layer, (*(_mix(p.color, (255, 255, 255), 0.6) if p.hovered else p.color), edge_a), rect,
-                                 width=2, border_radius=10)
+            pygame.draw.rect(layer, (*body, alpha), rect, border_radius=radius)
+            if p.hovered:
+                pygame.draw.rect(layer, (245, 247, 252, 255), rect, width=2, border_radius=radius)
+            elif p.queued == "stop" and blink:
+                pygame.draw.rect(layer, (255, 80, 80, 255), rect, width=2, border_radius=radius)
+            elif overlay:
+                pygame.draw.rect(layer, (*p.color, 110), rect, width=1, border_radius=radius)
         s.blit(layer, grid.topleft)
-        for p in pads:
-            rect = pygame.Rect(int(grid.x + p.col * cw + gap / 2), int(grid.y + p.row * ch + gap / 2), int(cw - gap), int(ch - gap))
-            k_flash = max(0.0, 1.0 - p.hit_age / flash)
-            bright = p.held or k_flash > 0.3
-            label_col = theme.BG if bright else (theme.TEXT if overlay else _scale(p.color, 0.75))
-            ui.text(s, self.fonts.label, f"{note_name(p.note)}  {p.note}", (rect.x + 9, rect.bottom - 7), label_col, anchor="bottomleft")
-            if self.view.show_debug and p.hits:
-                ui.text(s, self.fonts.mono, str(p.hits), (rect.right - 8, rect.y + 5), label_col, anchor="topright")
+        small = min(cw, ch) < 56
+        font = self.fonts.mono if small else self.fonts.label
+        for p, rect in zip(pads, rects):
+            if not p.label:
+                continue
+            bright = p.held or p.playing or (p.queued and blink)
+            col = theme.BG if bright and sum(p.color) > 300 else theme.TEXT
+            ui.text(s, font, p.label, (grid.x + rect.x + 6, grid.y + rect.bottom - 4), col, anchor="bottomleft")
+
+    def _draw_strips(self, strips: tuple[StripView, ...], grid: pygame.Rect, overlay: bool) -> None:
+        s = self.screen
+        n = max(1, len(strips))
+        cw = grid.w / n
+        gap = max(6, int(cw * 0.18))
+        layer = pygame.Surface(grid.size, pygame.SRCALPHA)
+        for st in strips:
+            hue = (st.index / n * 0.8 + 0.55) % 1.0
+            color = tuple(int(c * 255) for c in colorsys.hsv_to_rgb(hue, 0.7, 1.0))
+            rect = pygame.Rect(int(st.index * cw + gap / 2), 26, int(cw - gap), grid.h - 66)
+            pygame.draw.rect(layer, (20, 22, 28, 150 if overlay else 255), rect, border_radius=10)
+            fill_h = int(rect.h * st.value / 127)
+            fill = pygame.Rect(rect.x, rect.bottom - fill_h, rect.w, fill_h)
+            pygame.draw.rect(layer, (*color, 235 if st.grabbed else 160), fill, border_radius=10)
+            pygame.draw.rect(layer, (*((245, 247, 252) if st.grabbed else color), 255), rect, width=2 if st.grabbed else 1,
+                             border_radius=10)
+        s.blit(layer, grid.topleft)
+        narrow = cw < 78
+        for st in strips:
+            cx = grid.x + int(st.index * cw + cw / 2)
+            name = st.name.upper()[:4] if narrow else st.name.upper()
+            ui.text(s, self.fonts.label, name, (cx, grid.y + 4), theme.TEXT, anchor="midtop")
+            ui.text(s, self.fonts.mono, f"{st.value}", (cx, grid.bottom - 36), theme.TEXT, anchor="midtop")
+            ui.text(s, self.fonts.mono, f"CC{st.cc}", (cx, grid.bottom - 2), theme.TEXT_DIM, anchor="midbottom")
 
     # -- side panel --------------------------------------------------------------
-    def _draw_side(self, snap: EngineSnapshot, rect: pygame.Rect) -> None:
+    def _draw_side(self, snap: EngineSnapshot, cv: ControllerView, rect: pygame.Rect) -> None:
         y = rect.y
         # Hand cards
         hands: dict[str, Hand] = {}
@@ -215,7 +273,7 @@ class Renderer:
         # Hit log + stats
         log_card = pygame.Rect(rect.x, y, rect.w, rect.bottom - y)
         if log_card.h > 60:
-            self._hit_log(snap, log_card)
+            self._hit_log(snap, cv, log_card)
 
     def _draw_skeleton(self, hand: Hand, to_px, pinched: frozenset) -> None:
         s = self.screen
@@ -261,28 +319,23 @@ class Renderer:
             fx += 26
         ui.text(s, f.mono, f"wrist {hand.wrist_angle_deg:+4.0f}°", (card.right - 14, card.y + 66), theme.TEXT_DIM, anchor="topright")
 
-    def _hit_log(self, snap: EngineSnapshot, card: pygame.Rect) -> None:
+    def _hit_log(self, snap: EngineSnapshot, cv: ControllerView, card: pygame.Rect) -> None:
         f, s = self.fonts, self.screen
         ui.panel(s, card)
-        ui.text(s, f.label, "PAD EVENTS", (card.x + 14, card.y + 12), theme.TEXT_DIM)
+        ui.text(s, f.label, "MIDI EVENTS", (card.x + 14, card.y + 12), theme.TEXT_DIM)
         ui.text(s, f.mono, f"pinches {snap.pinch_count}", (card.right - 14, card.y + 12), theme.TEXT_DIM, anchor="topright")
         y = card.y + 36
         stats_h = 58 if self.view.show_debug else 0
-        for ev, latency in snap.recent_events:
+        colors = {"on": theme.TEXT, "off": theme.TEXT_FAINT, "cc": theme.TEXT, "info": theme.ACCENT}
+        for entry in cv.log:
             if y + 18 > card.bottom - stats_h - 6:
                 break
-            who = "mouse" if ev.owner == "mouse" else (f"hand #{ev.owner}" if ev.owner is not None else "all")
-            if ev.kind == "on":
-                lat = f"{latency:4.0f} ms" if ev.owner != "mouse" else ""
-                line = f"ON  {note_name(ev.note):>4} {ev.note:3d} v{ev.velocity:<3d} {who:<8} {lat}"
-                col = theme.TEXT
-            else:
-                line = f"off {note_name(ev.note):>4} {ev.note:3d}      {who}"
-                col = theme.TEXT_FAINT
-            ui.text(s, f.mono, line, (card.x + 14, y), col)
+            ui.text(s, f.mono, entry.text[:30], (card.x + 14, y), colors.get(entry.kind, theme.TEXT))
+            if entry.latency_ms is not None:
+                ui.text(s, f.mono, f"{entry.latency_ms:3.0f} ms", (card.right - 14, y), theme.TEXT_DIM, anchor="topright")
             y += 18
-        if not snap.recent_events:
-            ui.text(s, f.body, "pinch over a pad to hit it", (card.x + 14, y), theme.TEXT_FAINT)
+        if not cv.log:
+            ui.text(s, f.body, "pinch a pad to play", (card.x + 14, y), theme.TEXT_FAINT)
         if self.view.show_debug:
             fr = snap.frame
             lines = [

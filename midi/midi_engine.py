@@ -1,18 +1,21 @@
 """
-MIDI engine: the only component that talks to a MIDI port.
+MIDI engine: the only component that talks to MIDI ports.
 
 Responsibilities
 * Open the output port chosen by name (or a virtual port where supported),
-  and keep retrying in the background if it is missing or disappears, so
-  you can start loopMIDI / Ableton before or after AirPad.
+  plus an optional input port for Ableton's clock, and keep retrying in the
+  background if either is missing or disappears, so loopMIDI / Ableton can
+  start before or after AirPad.
 * Send Note On / Note Off / Control Change from any thread (one lock).
 * **Never leave a note stuck.** Every sounding note is tracked in a registry.
   A retrigger of a sounding note sends Note Off first; `panic()` turns off
   every registered note and then sends All Notes Off (CC 123) on every channel
   used; `stop()` calls it, and an atexit hook calls `stop()` as a last resort.
+* Poll the input port on its own thread and pass messages (clock, start,
+  stop, song position) to a callback, the Transport.
 
 Messages are sent immediately on the calling thread (the engine thread for
-gestures), so the tracking-to-MIDI path has no queue hop.
+gestures, the clock thread for quantized launches), so there is no queue hop.
 """
 
 from __future__ import annotations
@@ -25,112 +28,188 @@ from typing import Callable
 
 import mido
 
-from controller.pad_grid import PadEvent
 from midi import midi_devices as devices
-from midi.midi_mapping import MidiMapping
 
 log = logging.getLogger(__name__)
 
-# (port_name or None, virtual: bool) -> mido output port
+# (port_name or None, virtual: bool) -> mido port
 PortOpener = Callable[[str | None, bool], object]
 
 
 class MidiEngine:
-    def __init__(self, cfg, opener: PortOpener | None = None, lister: Callable[[], list[str]] | None = None):
+    def __init__(
+        self,
+        cfg,
+        input_names: tuple[str, ...] = (),
+        on_input: Callable[[object, float], None] | None = None,
+        opener: PortOpener | None = None,
+        lister: Callable[[], list[str]] | None = None,
+        in_opener: Callable[[str], object] | None = None,
+        in_lister: Callable[[], list[str]] | None = None,
+    ):
         self.cfg = cfg
-        self.mapping = MidiMapping(cfg)
-        self._opener = opener
-        self._lister = lister
-        self.backend = "custom" if opener else ""
+        self.input_names = tuple(input_names)
+        self.on_input = on_input
+        self._opener, self._lister = opener, lister
+        self._in_opener, self._in_lister = in_opener, in_lister
+        self._custom = opener is not None
+        self.backend = "custom" if self._custom else ""
         self._port = None
+        self._in_port = None
         self.port_name: str | None = None
+        self.input_name: str | None = None
         self.status = "starting"  # starting | connected | no port | error | stopped
         self.available: list[str] = []
         self._lock = threading.RLock()
+        self._in_lock = threading.Lock()
         self._active: set[tuple[int, int]] = set()  # (channel, note) sounding
         self._used_channels: set[int] = set()
         self._stop = threading.Event()
-        self._thread: threading.Thread | None = None
-        self._preferred: str | None = None  # set by next_port()
+        self._threads: list[threading.Thread] = []
+        self._preferred: str | None = None
         self.sent = 0
+        self.received = 0
         self.last_message = ""
         self._stopped = False
+        self._warned_input = False
 
     # -- lifecycle -----------------------------------------------------------
     def start(self) -> "MidiEngine":
-        if self._opener is None:
+        if not self._custom:
             self.backend = devices.select_backend(self.cfg.backend)
         self._try_connect()
-        self._thread = threading.Thread(target=self._reconnect_loop, name="midi-reconnect", daemon=True)
-        self._thread.start()
+        for target, name in ((self._reconnect_loop, "midi-reconnect"), (self._input_loop, "midi-in")):
+            th = threading.Thread(target=target, name=name, daemon=True)
+            th.start()
+            self._threads.append(th)
         atexit.register(self.stop)
         return self
 
     def stop(self) -> None:
-        """All notes off, close the port. Safe to call more than once."""
+        """All notes off, close the ports. Safe to call more than once."""
         if self._stopped:
             return
         self._stopped = True
         self._stop.set()
-        if self._thread:
-            self._thread.join(timeout=2.0)
+        for th in self._threads:
+            th.join(timeout=2.0)
         with self._lock:
             self.panic()
             self._close()
+            self._close_input()
             self.status = "stopped"
-        if self._opener is None and self.backend:
+        if not self._custom and self.backend:
             devices.shutdown(self.backend)
 
     # -- connection ----------------------------------------------------------
     def _list(self) -> list[str]:
         return self._lister() if self._lister else devices.list_outputs()
 
+    def _list_inputs(self) -> list[str]:
+        return self._in_lister() if self._in_lister else devices.list_inputs()
+
     def _open(self, name: str | None, virtual: bool):
         if self._opener:
             return self._opener(name, virtual)
-        if virtual:
-            return mido.open_output(name, virtual=True)
-        return mido.open_output(name)
+        return mido.open_output(name, virtual=True) if virtual else mido.open_output(name)
+
+    def _open_input(self, name: str):
+        return self._in_opener(name) if self._in_opener else mido.open_input(name)
 
     def _try_connect(self) -> bool:
-        with self._lock:
-            if self._port is not None:
+        with self._lock, self._in_lock:
+            need_out = self._port is None
+            need_in = bool(self.input_names) and self._in_port is None
+            if not (need_out or need_in):
                 return True
-            try:
-                if self._opener is None:
+            # PortMidi only sees new ports after a restart, which would also
+            # close open ports, so refresh only while nothing is open.
+            if not self._custom and self._port is None and self._in_port is None:
+                try:
                     devices.refresh(self.backend)
-                self.available = self._list()
-                wanted = ((self._preferred,) if self._preferred else ()) + tuple(self.cfg.output_names)
-                name = devices.find_output(wanted, self.available)
-                virtual = False
-                if name is None and self.cfg.use_virtual_port and (
-                    self._opener is not None or devices.supports_virtual_ports(self.backend)
-                ):
-                    name, virtual = self.cfg.virtual_port_name, True
-                if name is None:
-                    if self.status != "no port":
-                        log.warning(
-                            "No MIDI output matching %s. Available: %s. Create a loopMIDI port named 'AirPad'.",
-                            list(self.cfg.output_names), self.available or "none",
-                        )
-                    self.status = "no port"
-                    return False
-                self._port = self._open(name, virtual)
-                self.port_name = name + (" (virtual)" if virtual else "")
-                self.status = "connected"
-                log.info("MIDI output connected: %s", self.port_name)
-                return True
-            except Exception as exc:
-                if self.status != "error":
-                    log.error("Could not open MIDI output: %s", exc)
-                self.status = "error"
-                self._port = None
-                return False
+                except Exception:
+                    log.exception("MIDI device refresh failed")
+            if need_out:
+                self._connect_output()
+            if need_in:
+                self._connect_input()
+            return self._port is not None
+
+    def _connect_output(self) -> None:
+        try:
+            self.available = self._list()
+            # Never send notes into the clock port.
+            candidates = [n for n in self.available if not any(w.lower() in n.lower() for w in self.input_names)]
+            wanted = ((self._preferred,) if self._preferred else ()) + tuple(self.cfg.output_names)
+            name = devices.find_output(wanted, candidates)
+            virtual = False
+            if name is None and self.cfg.use_virtual_port and (self._custom or devices.supports_virtual_ports(self.backend)):
+                name, virtual = self.cfg.virtual_port_name, True
+            if name is None:
+                if self.status != "no port":
+                    log.warning(
+                        "No MIDI output matching %s. Available: %s. Create a loopMIDI port named 'AirPad'.",
+                        list(self.cfg.output_names), self.available or "none",
+                    )
+                self.status = "no port"
+                return
+            self._port = self._open(name, virtual)
+            self.port_name = name + (" (virtual)" if virtual else "")
+            self.status = "connected"
+            log.info("MIDI output connected: %s", self.port_name)
+        except Exception as exc:
+            if self.status != "error":
+                log.error("Could not open MIDI output: %s", exc)
+            self.status = "error"
+            self._port = None
+
+    def _connect_input(self) -> None:
+        try:
+            name = devices.find_output(self.input_names, self._list_inputs())
+            if name is None:
+                if not self._warned_input:
+                    log.info("No MIDI clock input matching %s; using the internal clock", list(self.input_names))
+                    self._warned_input = True
+                return
+            self._in_port = self._open_input(name)
+            self.input_name = name
+            self._warned_input = False
+            log.info("MIDI clock input connected: %s", name)
+        except Exception as exc:
+            log.error("Could not open MIDI input: %s", exc)
+            self._in_port = None
 
     def _reconnect_loop(self) -> None:
         while not self._stop.wait(self.cfg.reconnect_interval_s):
-            if self._port is None:
+            if self._port is None or (self.input_names and self._in_port is None):
                 self._try_connect()
+
+    def _input_loop(self) -> None:
+        while not self._stop.is_set():
+            port = self._in_port
+            if port is None:
+                time.sleep(0.05)
+                continue
+            try:
+                with self._in_lock:
+                    msgs = list(port.iter_pending()) if self._in_port is port else []
+            except Exception as exc:
+                log.error("MIDI input failed (%s); will reconnect", exc)
+                with self._in_lock:
+                    self._close_input()
+                continue
+            # Dispatch outside the lock: listeners may send MIDI (quantized
+            # launches), which takes the output lock.
+            now = time.perf_counter()
+            for msg in msgs:
+                self.received += 1
+                if self.on_input:
+                    try:
+                        self.on_input(msg, now)
+                    except Exception:
+                        log.exception("MIDI input handler failed")
+            if not msgs:
+                time.sleep(0.0005)  # ~1 ms polling; clock ticks are ~20 ms apart
 
     def _close(self) -> None:
         if self._port is not None:
@@ -140,14 +219,21 @@ class MidiEngine:
                 log.exception("Error closing MIDI port")
         self._port = None
 
+    def _close_input(self) -> None:
+        if self._in_port is not None:
+            try:
+                self._in_port.close()
+            except Exception:
+                log.exception("Error closing MIDI input")
+        self._in_port = None
+        self.input_name = None
+
     def next_port(self) -> str | None:
         """Switch to the next available output port (keyboard shortcut M)."""
         with self._lock:
             self.panic()
             self._close()
-            if self._opener is None:
-                devices.refresh(self.backend)
-            ports = self._list()
+            ports = [n for n in self._list() if not any(w.lower() in n.lower() for w in self.input_names)]
             if not ports:
                 self._preferred = None
             else:
@@ -212,21 +298,13 @@ class MidiEngine:
             for channel, note in sorted(self._active):
                 self._send_note_off(channel, note)
             self._active.clear()
-            for ch in sorted(self._used_channels | {self.mapping.pad_channel}):
+            for ch in sorted(self._used_channels):
                 self._send(mido.Message("control_change", channel=ch, control=123, value=0))
 
     @property
     def active_notes(self) -> frozenset:
         with self._lock:
             return frozenset(self._active)
-
-    # -- controller events ----------------------------------------------------
-    def handle_pad_event(self, ev: PadEvent) -> None:
-        action = self.mapping.pad_event(ev)
-        if action.on:
-            self.note_on(action.channel, action.note, action.velocity)
-        else:
-            self.note_off(action.channel, action.note)
 
     def status_text(self) -> tuple[str, str]:
         """(state, label) for the UI."""
@@ -237,6 +315,24 @@ class MidiEngine:
         if self.status == "error":
             return "error", "MIDI ERROR"
         return "off", f"MIDI {self.status.upper()}"
+
+
+class NullMidi:
+    """Stand-in when MIDI is disabled, so the controller code has no special cases."""
+
+    connected = False
+
+    def note_on(self, channel, note, velocity):
+        pass
+
+    def note_off(self, channel, note):
+        pass
+
+    def control_change(self, channel, control, value):
+        pass
+
+    def panic(self):
+        pass
 
 
 def wait_connected(engine: MidiEngine, timeout: float) -> bool:

@@ -79,6 +79,14 @@ def list_outputs() -> list[str]:
         return []
 
 
+def list_inputs() -> list[str]:
+    try:
+        return list(dict.fromkeys(mido.get_input_names()))
+    except Exception:
+        log.exception("Could not list MIDI inputs")
+        return []
+
+
 def find_output(wanted: tuple[str, ...] | list[str], available: list[str]) -> str | None:
     """First available port whose name contains one of `wanted` (case-insensitive, in priority order)."""
     for w in wanted:

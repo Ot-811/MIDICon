@@ -24,8 +24,12 @@ Pinch state machine (one per hand)::
   closed: closing a pinch drags the index tip toward the thumb, and without
   this the hit often lands on the pad below the one you pointed at.
 
-Other gestures (open palm, two-finger mode switch, vertical strips, circular
-knobs) arrive in Phases 4 and 6 using the same pattern.
+* **Two-finger "V"** (index + middle up, ring + pinky curled) held for
+  `mode_switch_hold_s` emits MODE_SWITCH once, with a cooldown; it must be
+  released before it can fire again.
+
+Vertical strip movement is handled by the strips mode from the cursor while
+a pinch is held. Open palm and circular knobs arrive in Phase 6.
 """
 
 from __future__ import annotations
@@ -40,6 +44,7 @@ from vision.landmark_processor import Hand
 class GestureType(Enum):
     PINCH_START = "pinch_start"
     PINCH_END = "pinch_end"
+    MODE_SWITCH = "mode_switch"  # two-finger "V" held
 
 
 @dataclass(frozen=True)
@@ -63,6 +68,7 @@ class _HandState:
     last_cursor: tuple[float, float] = (0.5, 0.5)
     cursor_history: deque = field(default_factory=lambda: deque(maxlen=16))  # (t, x, y)
     ratio_history: deque = field(default_factory=lambda: deque(maxlen=6))  # (t, ratio)
+    v_since: float | None = None  # when the two-finger pose started
 
 
 def classify_pose(hand: Hand, pinch_on: float) -> str:
@@ -85,6 +91,7 @@ class GestureRecognizer:
     def __init__(self, cfg):
         self.cfg = cfg
         self._states: dict[int, _HandState] = {}
+        self._last_mode_switch = float("-inf")
 
     def is_pinched(self, hand_id: int) -> bool:
         st = self._states.get(hand_id)
@@ -150,6 +157,20 @@ class GestureRecognizer:
                 st.pinched = False
                 st.last_release = t
                 events.append(GestureEvent(GestureType.PINCH_END, hand.id, hand.handedness, t, cursor, reason="released"))
+
+            # Two-finger "V": held for mode_switch_hold_s -> one MODE_SWITCH, then
+            # a global cooldown. Never while pinching (the pose would be
+            # ambiguous) and the pose must be released before it can fire again.
+            if not st.pinched and classify_pose(hand, cfg.pinch_on) == "two":
+                if st.v_since is None:
+                    st.v_since = t
+                elif (t - st.v_since >= cfg.mode_switch_hold_s and st.v_since != float("inf")
+                      and t - self._last_mode_switch >= cfg.mode_switch_cooldown_s):
+                    self._last_mode_switch = t
+                    st.v_since = float("inf")  # latched until the pose ends
+                    events.append(GestureEvent(GestureType.MODE_SWITCH, hand.id, hand.handedness, t, cursor))
+            else:
+                st.v_since = None
 
             st.cursor_history.append((t, *cursor))
             st.ratio_history.append((t, ratio))

@@ -117,20 +117,75 @@ class InteractionConfig:
     # A pinch survives tracking dropouts shorter than this (seconds); longer
     # ones release it, so a note can never get stuck.
     lost_grace_s: float = 0.12
+    # Two-finger "V" (index + middle up) held this long switches mode;
+    # then no further switch for the cooldown.
+    mode_switch_hold_s: float = 0.4
+    mode_switch_cooldown_s: float = 1.2
 
 
 @dataclass
 class ControllerConfig:
-    rows: int = 4
-    cols: int = 4
-    # Note of the bottom-left pad; pads count up left-to-right, then upward,
-    # which matches an Ableton Drum Rack (C1 = 36).
-    base_note: int = 36
-    # Optional explicit note per pad, row by row from the TOP-left
-    # (rows * cols values). Empty = use base_note layout.
-    notes: tuple[int, ...] = ()
+    rows: int = 8
+    cols: int = 8
+    # Mode at start-up: "drum", "note" or "strips".
+    start_mode: str = "session"
     default_velocity: int = 100
     hit_flash_s: float = 0.25
+
+
+@dataclass
+class DrumConfig:
+    channel: int = 1  # 1-16
+    # "quadrants": four 4x4 blocks like Push/APC (bottom-left block = the 16
+    # pads Ableton's Drum Rack shows first, C1-D#2); "linear": rows of 8 from
+    # the bottom-left; "custom": use `notes`.
+    layout: str = "quadrants"
+    base_note: int = 36
+    notes: tuple[int, ...] = ()  # custom: rows*cols notes, row by row from the TOP-left
+    # Launch quantization: "off", "1/16", "1/8", "1/4", "1/2" or "bar".
+    # With "bar", a pinched pad starts on the next bar line (for loops).
+    launch_quantize: str = "bar"
+    # Latch: a pinch starts the pad and it keeps playing after you let go;
+    # pinch it again to stop it (also on the next bar when quantized).
+    # Off: the pad plays only while pinched (classic drum hits).
+    latch: bool = True
+
+
+@dataclass
+class NoteConfig:
+    channel: int = 2  # 1-16
+    root: int = 0  # 0 = C, 1 = C#, ... 11 = B
+    scale: str = "minor"
+    octave: int = 2  # bottom-left pad = root in this octave (Ableton naming, C3 = 60)
+    # "in_key": only scale notes, each row a 4th up (like Push/APC);
+    # "chromatic": all 12 notes, each row 5 semitones up, out-of-key pads dimmed.
+    layout: str = "in_key"
+
+
+@dataclass
+class StripsConfig:
+    channel: int = 1  # 1-16
+    names: tuple[str, ...] = ("Volume", "Pan", "Reverb", "Delay", "Filter", "Mod", "Expr", "User")
+    ccs: tuple[int, ...] = (7, 10, 91, 92, 74, 1, 11, 16)
+    initial: tuple[int, ...] = (100, 64, 0, 0, 127, 0, 127, 0)
+    # "absolute": the value jumps to where you grab (like a touch strip);
+    # "relative": it moves from its current value by how far you move.
+    mode: str = "absolute"
+    relative_sensitivity: float = 1.0
+
+
+@dataclass
+class ClockConfig:
+    # "auto": follow Ableton's MIDI clock when it arrives, otherwise run the
+    # internal clock at `bpm`. "external" / "internal" force one source.
+    source: str = "auto"
+    bpm: float = 120.0
+    beats_per_bar: int = 4
+    # Port Ableton sends to: its MIDI clock (Settings > MIDI: Out "AirPad
+    # Return" > Sync on) and the AirPad control surface's session feedback.
+    input_names: tuple[str, ...] = ("AirPad Return", "AirPad Sync")
+    # External clock counts as lost after this long without a tick.
+    external_timeout_s: float = 0.5
 
 
 @dataclass
@@ -146,8 +201,6 @@ class MidiConfig:
     # when no matching port exists (Ableton then sees "AirPad" directly).
     virtual_port_name: str = "AirPad"
     use_virtual_port: bool = True
-    # MIDI channel for the pads, 1-16 as shown in Ableton.
-    pad_channel: int = 1
     # "note_off" sends real Note Off messages; "velocity_zero" sends Note On
     # with velocity 0 (some devices prefer it).
     note_off_mode: str = "note_off"
@@ -177,6 +230,10 @@ class AppConfig:
     smoothing: SmoothingConfig = field(default_factory=SmoothingConfig)
     interaction: InteractionConfig = field(default_factory=InteractionConfig)
     controller: ControllerConfig = field(default_factory=ControllerConfig)
+    drum: DrumConfig = field(default_factory=DrumConfig)
+    note: NoteConfig = field(default_factory=NoteConfig)
+    strips: StripsConfig = field(default_factory=StripsConfig)
+    clock: ClockConfig = field(default_factory=ClockConfig)
     midi: MidiConfig = field(default_factory=MidiConfig)
     ui: UIConfig = field(default_factory=UIConfig)
     log_level: str = "INFO"

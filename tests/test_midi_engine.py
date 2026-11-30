@@ -1,10 +1,6 @@
-import pytest
-
 from config import MidiConfig
-from controller.pad_grid import PadEvent
 from midi.midi_devices import find_output
 from midi.midi_engine import MidiEngine
-from midi.midi_mapping import MidiMapping
 
 
 class FakePort:
@@ -48,14 +44,52 @@ def test_connects_to_preferred_name():
     eng.stop()
 
 
-def test_pad_events_become_notes():
-    eng, opened = make(pad_channel=10)
-    eng.handle_pad_event(PadEvent("on", 0, 36, 1, 0.0, 100))
-    eng.handle_pad_event(PadEvent("off", 0, 36, 1, 0.1))
+def test_notes_and_channel():
+    eng, opened = make()
+    eng.note_on(9, 36, 100)
+    eng.note_off(9, 36)
     assert summary(opened[0]) == [("note_on", 36, 100), ("note_off", 36, 0)]
     assert opened[0].messages[0].channel == 9
     assert not eng.active_notes
     eng.stop()
+
+
+def test_output_never_uses_clock_port():
+    opened = []
+    eng = MidiEngine(MidiConfig(), input_names=("AirPad Return",),
+                     opener=lambda n, v: opened.append(FakePort(n)) or opened[-1],
+                     lister=lambda: ["AirPad Return", "AirPad"],
+                     in_opener=lambda n: FakeIn(n, []), in_lister=lambda: ["AirPad Return"]).start()
+    assert eng.port_name == "AirPad" and eng.input_name == "AirPad Return"
+    eng.stop()
+
+
+class FakeIn:
+    def __init__(self, name, msgs):
+        self.name, self.msgs, self.closed = name, list(msgs), False
+
+    def iter_pending(self):
+        out, self.msgs = self.msgs, []
+        return iter(out)
+
+    def close(self):
+        self.closed = True
+
+
+def test_input_messages_reach_callback():
+    import time
+
+    import mido
+    got = []
+    msgs = [mido.Message("start"), mido.Message("clock"), mido.Message("note_on", channel=15, note=3, velocity=2)]
+    eng = MidiEngine(MidiConfig(), input_names=("Ret",), on_input=lambda m, t: got.append(m.type),
+                     opener=lambda n, v: FakePort(n), lister=lambda: ["AirPad"],
+                     in_opener=lambda n: FakeIn(n, msgs), in_lister=lambda: ["Ret"]).start()
+    deadline = time.time() + 2
+    while len(got) < 3 and time.time() < deadline:
+        time.sleep(0.01)
+    eng.stop()
+    assert got == ["start", "clock", "note_on"]
 
 
 def test_retrigger_closes_previous_note_first():
@@ -136,8 +170,3 @@ def test_next_port_cycles():
     assert eng.next_port() == "loopMIDI Port"
     assert eng.next_port() == "Other"
     eng.stop()
-
-
-def test_mapping_validates_channel():
-    with pytest.raises(ValueError):
-        MidiMapping(MidiConfig(pad_channel=0))

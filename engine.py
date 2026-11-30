@@ -2,7 +2,8 @@
 Real-time engine thread.
 
     camera thread ──latest frame──▶ engine thread ──snapshot──▶ UI thread (Pygame)
-                                    track → smooth → (Phase 2+) gestures → controller → MIDI
+                                    track → smooth → gestures → controller → MIDI
+    clock thread (internal or Ableton's MIDI clock) ──ticks──▶ controller (quantized launches) → MIDI
 
 The engine runs once per *camera* frame, independent of the render loop, so a
 slow or vsync-blocked render can never delay a MIDI message. From Phase 3 the
@@ -18,11 +19,9 @@ from __future__ import annotations
 import logging
 import threading
 import time
-from collections import deque
 from dataclasses import dataclass, field
-from typing import Callable
 
-from controller.pad_grid import PadEvent, PadGrid, PadView
+from controller.controller_modes import Controller
 from vision.camera import Camera, Frame
 from vision.gesture_recognition import GestureRecognizer, GestureType
 from vision.hand_tracker import HandTracker
@@ -44,7 +43,6 @@ class EngineSnapshot:
     camera_fps: float = 0.0
     errors: int = 0
     pinched: frozenset = frozenset()  # hand ids currently pinching
-    recent_events: tuple = ()  # (PadEvent, latency_ms), newest first
     pinch_count: int = 0
     stats: dict = field(default_factory=dict)
 
@@ -56,20 +54,13 @@ class Engine:
         tracker: HandTracker,
         processor: LandmarkProcessor,
         gestures: GestureRecognizer,
-        grid: PadGrid,
-        interaction_cfg,
+        controller: Controller,
     ):
         self.camera = camera
         self.tracker = tracker
         self.processor = processor
         self.gestures = gestures
-        self.grid = grid
-        self.icfg = interaction_cfg
-        # Called with each PadEvent, on the thread that produced it (engine or
-        # UI). Phase 3 registers the MIDI engine here.
-        self.pad_listeners: list[Callable[[PadEvent], None]] = []
-        self._recent: deque = deque(maxlen=8)
-        self._recent_lock = threading.Lock()
+        self.controller = controller
         self._pinch_count = 0
         self._snapshot = EngineSnapshot()
         self._lock = threading.Lock()
@@ -89,55 +80,30 @@ class Engine:
             self._thread.join(timeout=3.0)
             if self._thread.is_alive():
                 log.warning("Engine thread did not stop within 3 s")
-
-    # -- controller I/O -------------------------------------------------------
-    def _emit(self, events: list[PadEvent], frame_ts: float | None) -> None:
-        for ev in events:
-            for listener in self.pad_listeners:
-                try:
-                    listener(ev)
-                except Exception:
-                    log.exception("Pad listener failed")
-            # Measured after the listeners ran, so with MIDI attached this is
-            # frame arrival -> MIDI message sent.
-            latency = (time.perf_counter() - frame_ts) * 1000.0 if frame_ts is not None else 0.0
-            with self._recent_lock:
-                self._recent.appendleft((ev, latency))
-
-    def mouse_press(self, idx: int) -> None:
-        ev = self.grid.press(idx, "mouse", time.perf_counter())
-        if ev:
-            self._emit([ev], None)
-
-    def mouse_release(self) -> None:
-        self._emit(self.grid.release("mouse", time.perf_counter()), None)
-
-    def release_everything(self) -> None:
-        """Release all held pads. Call after stop() (gesture state is engine-thread owned)."""
-        self.gestures.reset()
-        self._emit(self.grid.release_all(time.perf_counter()), None)
-
-    def pad_views(self) -> tuple[PadView, ...]:
-        return self.grid.views(time.perf_counter())
+        self._end_all_pinches()
 
     def _apply_gestures(self, hands, frame: Frame) -> None:
-        t = frame.timestamp
-        margin = self.icfg.hover_margin
+        ctl = self.controller
+        ts = frame.timestamp
         for hand in hands:
-            self.grid.set_hover(hand.id, hand.cursor, margin)
-        self.grid.clear_hover({h.id for h in hands} | {"mouse"})
-        out: list[PadEvent] = []
-        for ev in self.gestures.update(hands, t):
+            ctl.hover(hand.id, hand.cursor)
+        ctl.clear_hover({h.id for h in hands} | {"mouse"})
+        for ev in self.gestures.update(hands, ts):
             if ev.type is GestureType.PINCH_START:
                 self._pinch_count += 1
-                idx = self.grid.pad_at(ev.cursor, self.grid.hovered_pad(ev.hand_id), margin)
-                pe = self.grid.press(idx, ev.hand_id, t)
-                if pe:
-                    out.append(pe)
+                ctl.press(ev.hand_id, ev.cursor, ts)
             elif ev.type is GestureType.PINCH_END:
-                out.extend(self.grid.release(ev.hand_id, t))
-        if out:
-            self._emit(out, frame.timestamp)
+                ctl.release(ev.hand_id, ts)
+            elif ev.type is GestureType.MODE_SWITCH:
+                ctl.next_mode()
+        for hand in hands:  # vertical movement while pinched (touch strips)
+            if self.gestures.is_pinched(hand.id):
+                ctl.drag(hand.id, hand.cursor, ts)
+
+    def _end_all_pinches(self) -> None:
+        for ev in self.gestures.reset():
+            self.controller.release(ev.hand_id)
+        self.controller.clear_hover({"mouse"})
 
     def snapshot(self) -> EngineSnapshot:
         with self._lock:
@@ -160,11 +126,7 @@ class Engine:
                 # No new frame: keep the UI informed (camera may be reconnecting).
                 if self.camera.status != "live":
                     self.processor.reset()
-                    # Camera gone: end every pinch so nothing stays held.
-                    lost = self.gestures.reset()
-                    released = [e for ev in lost for e in self.grid.release(ev.hand_id, time.perf_counter())]
-                    self.grid.clear_hover({"mouse"})
-                    self._emit(released, None)
+                    self._end_all_pinches()  # camera gone: nothing may stay held
                 self._publish(camera_status=self.camera.status, camera_fps=self.camera.measured_fps, hands=(), pinched=frozenset())
                 continue
             last_index = frame.index
@@ -195,10 +157,5 @@ class Engine:
                 camera_fps=self.camera.measured_fps,
                 errors=self._errors,
                 pinched=frozenset(h.id for h in hands if self.gestures.is_pinched(h.id)),
-                recent_events=self._recent_snapshot(),
                 pinch_count=self._pinch_count,
             )
-
-    def _recent_snapshot(self) -> tuple:
-        with self._recent_lock:
-            return tuple(self._recent)

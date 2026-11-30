@@ -3,8 +3,10 @@
 A touchless MIDI controller for Ableton Live 12, played with your hands in front of a webcam.
 Inspired by the AKAI APC64. Design and roadmap: [ARCHITECTURE.md](ARCHITECTURE.md).
 
-**Current state: Phase 3, MIDI.** 16 RGB pads overlaid on your webcam image; point and pinch to hit them with
-either hand. Every hit is sent to Ableton Live as MIDI Note On / Note Off, and no note can stay stuck.
+**Current state: Phase 4, full controller.** Four modes on an 8×8 RGB grid overlaid on your webcam image:
+**Session** (launch Ableton Session View clips and scenes, with clip colours mirrored on the pads), **Drum**
+(Drum Rack, loops start on the next bar), **Note** (scales and keys) and **Strips** (8 CC faders). Point and pinch
+to play with either hand; show a two-finger "V" to switch mode. Tempo follows Ableton.
 
 ---
 
@@ -58,8 +60,20 @@ python tools\midi_test.py        # send a test pattern to Ableton, no camera nee
 
 Play: point your index finger at a pad (it lights up with a white outline), then **pinch thumb and index** to hit it.
 Hold the pinch to hold the pad, open your fingers to release. Clicking a pad with the mouse also plays it.
+**Switch mode:** hold up index + middle finger (a "V") for about half a second; it steps Session → Drum → Note → Strips.
 
-Keys: **M** next MIDI output port · **P** MIDI panic (all notes off) · **C** webcam image on/off · **L** landmarks on/off · **D** debug stats · **H** swap Left/Right labels · **F** fullscreen · **Q / Esc** quit.
+| Key | Action |
+|---|---|
+| Tab / 1-4 | next mode / Session, Drum, Note, Strips |
+| ← → ↑ ↓ | Session: move the red box by 1 (Shift: by 8). Note: ↑↓ octave, ←→ key |
+| Space | Ableton play / stop |
+| S / K | Note: next scale / in-key ↔ chromatic layout |
+| B / T | Drum: cycle launch quantize (off, 1/16 … bar) / latch on-off |
+| + / - | internal tempo (when Ableton's clock is not connected), Shift = ±10 |
+| P | panic: stop every note and loop now |
+| M | next MIDI output port |
+| C / L / D / H / F | camera image / hand skeletons / stats / swap Left-Right / fullscreen |
+| Q / Esc | quit (all notes off) |
 
 ### Configuration
 
@@ -79,11 +93,18 @@ Every setting has a default in `config.py`. To change one, run `python main.py -
 | `interaction.pinch_refractory_s` | 0.08 | after a release, closing again this soon counts as a shaky release, not a new hit |
 | `interaction.pinch_lookback_s` | 0.06 | a pinch hits the pad you pointed at this long before it closed |
 | `interaction.hover_margin` | 0.12 | how far (fraction of a pad) you must cross into a neighbour before hover moves |
-| `controller.rows` / `cols` | 4 / 4 | grid size (becomes 8×8 in Phase 4) |
-| `controller.base_note` | 36 | bottom-left pad note (C1, Ableton Drum Rack layout) |
-| `controller.notes` | [] | optional explicit note list, row by row from the top-left |
+| `controller.rows` / `cols` | 8 / 8 | grid size for Drum and Note modes |
+| `controller.start_mode` | session | mode at start-up: session, drum, note or strips |
+| `drum.layout` / `base_note` | quadrants / 36 | 4×4 blocks like Push/APC (bottom-left block = Drum Rack's first 16 pads), `linear` or `custom` (+ `drum.notes`) |
+| `drum.launch_quantize` | bar | off, 1/16, 1/8, 1/4, 1/2, bar: when a pinched drum pad starts |
+| `drum.latch` | true | pinch starts a pad and it keeps playing; pinch again to stop (on the next bar) |
+| `drum.channel` / `note.channel` / `strips.channel` | 1 / 2 / 1 | MIDI channels (1-16) |
+| `note.root` / `scale` / `octave` / `layout` | 0 (C) / minor / 2 / in_key | starting key, scale (major, minor, dorian, … blues, chromatic), octave, layout |
+| `strips.names` / `ccs` / `initial` | Volume … User / 7,10,91,92,74,1,11,16 / … | the 8 strips |
+| `strips.mode` | absolute | `absolute` (value = finger height) or `relative` (moves from current value) |
+| `clock.source` / `bpm` | auto / 120 | follow Ableton's clock when it arrives, else internal tempo |
+| `clock.input_names` | AirPad Return, AirPad Sync | port Ableton sends its clock and session feedback to |
 | `midi.output_names` | AirPad, loopMIDI, Loopback | output port used: first one whose name contains one of these |
-| `midi.pad_channel` | 1 | MIDI channel of the pads (1-16) |
 | `midi.backend` | auto | `rtmidi` if installed, else `pygame` (PortMidi) |
 | `midi.note_off_mode` | note_off | or `velocity_zero` (Note On with velocity 0) |
 | `ui.view_margin` | 0.06 | how much camera image is shown around the play area (smaller = bigger pads) |
@@ -97,11 +118,13 @@ Every setting has a default in `config.py`. To change one, run `python main.py -
 python -m pytest
 ```
 
-71 unit tests cover smoothing, geometry, configuration, hand identity, handedness voting, hand features,
+102 unit tests cover smoothing, geometry, configuration, hand identity, handedness voting, hand features,
 the pinch state machine (flicker, shaky releases, hands entering already pinched, tracking dropouts, look-back
 targeting), the pad grid (layout, sticky hover, press/release ownership) and an end-to-end engine run where one
 synthetic pinch must produce exactly one Note On and one Note Off, plus the MIDI engine (port matching, retrigger,
-stuck-note panic on exit, reconnect after the port disappears) with a fake port. No camera or MIDI device needed.
+stuck-note panic on exit, reconnect after the port disappears) with a fake port, the clock (internal tempo,
+Ableton Start/Song Position), drum/note/strip mappings, and every mode (bar-quantized latch launch and cancel, loops
+surviving mode switches, session commands and clip-colour feedback, strip CCs). No camera or MIDI device needed.
 
 ---
 
@@ -215,11 +238,78 @@ pinch values the meter shows for your relaxed hand and for a light pinch. That d
 5. Close loopMIDI's port (or restart loopMIDI) while AirPad runs: the pill turns yellow/red, then green again after it comes back.
 6. Read the ms values in the event log while drumming: that is camera-frame → MIDI latency. Tell me roughly what you see.
 
+## Phase 4: full controller + Ableton Session View
+
+### One-time Ableton setup
+
+1. **loopMIDI**: besides `AirPad`, add a second port named **`AirPad Return`**. Ableton sends its clock and
+   the clip states back to AirPad through it.
+2. **Install the control-surface script**: copy the folder `ableton\AirPad` from this project to
+   `Documents\Ableton\User Library\Remote Scripts\AirPad` (create `Remote Scripts` if it does not exist), then restart Live.
+3. **Live: Settings > Link, Tempo & MIDI**
+   * Control Surface: **AirPad**, Input: **AirPad**, Output: **AirPad Return**. A red box appears in Session View.
+   * MIDI Ports: **In: AirPad** → Track **on**, Remote **on**. **Out: AirPad Return** → **Sync on** (Track and Remote off).
+     **Out: AirPad** and **In: AirPad Return** stay **off** (otherwise MIDI loops back).
+4. Session View launch quantization (top bar, "Global Quantization") decides when clips start: **1 Bar** = loops start on the next bar.
+5. Optional for Drum/Note mode: a MIDI track with a Drum Rack listening to **AirPad, channel 1**, and an instrument
+   track listening to **AirPad, channel 2** (*MIDI From* → AirPad, then the channel dropdown).
+
+### The four modes
+
+* **Session** (`1`): the 8×8 pads are the clip slots inside the red box. Each pad shows the clip's colour: dim = stopped,
+  breathing = playing, blinking = queued, red = recording; empty slots are dark. Pinch a clip to launch it (it starts on
+  the next bar), pinch a playing clip to stop it. Right column `▶` = launch scene, bottom row `■` = stop that track,
+  corner = stop all. Arrow keys move the red box (Shift = 8 at a time), Space = play/stop.
+* **Drum** (`2`): 8×8 pads in four 4×4 blocks (bottom-left block = the Drum Rack's first 16 pads). With the defaults
+  (launch on **bar**, **latch** on) a pinch queues the pad (it blinks), it starts exactly on the next bar line and keeps
+  playing; pinch it again to stop it on the next bar; pinch a blinking pad to cancel. **B** changes the launch grid
+  (`off` = instant), **T** turns latch off (pad plays only while pinched) for normal finger drumming. Latched loops keep
+  playing when you switch to another mode. For loops in a Drum Rack: in each pad's Simpler choose **Classic** mode,
+  turn **Loop** on and **Warp** on so the loop follows the tempo.
+* **Note** (`3`): melodic pads in a scale. Blue = root note. In-key layout: each row is a 4th above the one below
+  (like Push/APC); **K** switches to chromatic (out-of-key notes dimmed). ↑↓ octave, ←→ key, **S** next scale.
+* **Strips** (`4`): 8 vertical touch strips. Pinch inside a strip and move up/down; the value follows your finger and
+  is sent as a CC. Defaults: Volume CC7, Pan CC10, Reverb CC91, Delay CC92, Filter CC74, Mod CC1, Expression CC11,
+  User CC16. To control any Ableton parameter: press **Ctrl+M** in Live (MIDI Map), click the parameter, move the
+  strip, press Ctrl+M again.
+
+Tempo: with **Sync** on for *Out: AirPad Return* and Live playing, the top bar shows **EXT** and AirPad's bar
+counter follows Live exactly. Without it, AirPad runs its own clock (**INT**, 120 BPM, change with + / -).
+
+### What was built
+
+* **`ableton/AirPad/`**: Ableton control-surface script. It receives AirPad's session commands (channel 16 notes),
+  launches/stops clips, scenes and tracks, moves the red session box, and sends every slot's state and colour back.
+* **`midi/session_protocol.py`**: the message protocol between AirPad and the script, plus the session state store.
+* **`midi/clock.py`**: transport at 24 ticks per beat, from Ableton's MIDI clock (Start/Stop/Song Position) or an
+  internal drift-free clock; drives quantized drum launches (and the Phase 5 sequencer).
+* **`controller/controller_modes.py`**: the Session, Drum, Note and Strips modes and the controller that switches
+  between them; momentary notes are released on every mode switch, latched loops keep running.
+* **`midi/midi_mapping.py`**: drum layouts, 13 scales, in-key/chromatic layouts, strip CC assignments, all from config.
+* **`controller/touch_strips.py`**: strip grab/move/release with absolute or relative values; a CC is only sent when the value changes.
+* **Gestures**: two-finger "V" held ~0.4 s switches mode (once per gesture, with a cooldown).
+* **MIDI engine**: now also reads the return port (clock + session feedback) on its own thread.
+
+### Phase 4 testing checklist
+
+1. Live shows the red box when AirPad is selected as Control Surface, and the top bar in AirPad says **LIVE SET**.
+2. Session: pads show your clips' colours. Pinch a clip: it blinks, then starts on the next bar and breathes. Pinch it again: it stops on the next bar.
+3. Scene `▶` launches a row; `■` stops a track; the corner stops all; arrows move the red box and the pads follow.
+4. With Live playing and Sync on, the top bar shows **EXT**, Live's tempo, and the bar counter matches Live's.
+5. Drum: pinch a loop pad; it starts exactly on Live's next bar 1. Pinch again; it stops at the next bar. Switch to Strips while it plays: it keeps playing.
+6. Drum with **B** → `off` and **T** → hold: pads behave like normal drum hits.
+7. Note: play a scale; change key/octave/scale with the keys; the pads relabel.
+8. Strips: map Filter to an Auto Filter's frequency with Ctrl+M and sweep it with your finger.
+9. The V gesture switches mode once per gesture and does not fire while you play.
+
 ## Troubleshooting
 
 * **MIDI NO PORT**: loopMIDI is not running or has no port; create one named `AirPad`. `python main.py --list-midi` shows what AirPad sees.
 * **Ableton gets nothing**: in Settings, *In: AirPad* needs Track on; the track's MIDI From must be AirPad or All Ins, and the track must be armed or monitoring In.
-* **Notes play twice / loopMIDI shows a red mute**: Ableton's *Out: AirPad* is on, which makes a feedback loop. Turn it off.
+* **Notes play twice / loopMIDI shows a red mute**: Ableton's *Out: AirPad* or *In: AirPad Return* is on, which makes a feedback loop. Turn them off.
+* **"AirPad" missing from Live's Control Surface list**: the folder must be `...\User Library\Remote Scripts\AirPad\` containing `__init__.py` and `AirPad.py` directly; restart Live. Errors from the script are in Live's `Log.txt` (`%AppData%\Ableton\Live 12.x.x\Preferences\Log.txt`, search for "AirPad").
+* **NO LIVE SET in session mode**: Control Surface Output must be *AirPad Return*, and AirPad must find that port (`python main.py --list-midi`). Start loopMIDI before Ableton and AirPad.
+* **Top bar stays INT while Live plays**: turn Sync on for *Out: AirPad Return* in Live's MIDI settings.
 
 * **Pinch fires too easily / not at all**: watch the pinch value on your hand card. Set `interaction.pinch_on` a bit above what a light pinch reads and `pinch_off` a bit below your relaxed hand, in `config.json`.
 

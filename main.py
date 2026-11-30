@@ -7,6 +7,8 @@ Phase 2: 4x4 RGB pad grid, fingertip-to-pad mapping, pinch triggering,
 hit feedback (mouse clicks also play pads).
 Phase 3: MIDI Note On/Off to Ableton via a loopMIDI (Windows) or virtual
 (macOS/Linux) port, with stuck-note protection.
+Phase 4: Session (Ableton clip launching), Drum, Note and Strips modes on an
+8x8 grid, tempo sync to Ableton's MIDI clock, bar-quantized loop launching.
 
 Run from this folder:
     python main.py                 # start
@@ -121,10 +123,12 @@ def main(argv=None) -> int:
     # Heavy imports after argument handling so --help/--list-cameras stay fast.
     import pygame
 
-    from controller.pad_grid import PadGrid
+    from controller.controller_modes import Controller
     from engine import Engine
-    from midi.midi_engine import MidiEngine
     from interface.renderer import Renderer
+    from midi import session_protocol
+    from midi.clock import Transport
+    from midi.midi_engine import MidiEngine, NullMidi
     from vision.gesture_recognition import GestureRecognizer
     from vision.hand_tracker import HandTracker, ensure_model
     from vision.landmark_processor import LandmarkProcessor
@@ -136,34 +140,47 @@ def main(argv=None) -> int:
         log.error("Could not start hand tracking: %s", exc)
         return 1
 
-    try:
-        grid = PadGrid(cfg.controller)
-    except ValueError as exc:
-        log.error("Controller configuration error: %s", exc)
-        tracker.close()
-        return 1
-    camera = Camera(cfg.camera)
-    processor = LandmarkProcessor(cfg.tracking, cfg.smoothing, cfg.interaction)
-    gestures = GestureRecognizer(cfg.interaction)
-    engine = Engine(camera, tracker, processor, gestures, grid, cfg.interaction)
-    engine.pad_listeners.append(lambda ev: log.debug("pad %s %d note %d owner %s vel %d", ev.kind, ev.pad, ev.note, ev.owner, ev.velocity))
+    # Ableton's return port carries both its MIDI clock and the session
+    # feedback from the AirPad control-surface script.
+    transport = Transport(cfg.clock)
+    session = session_protocol.SessionState()
+
+    def on_midi_input(msg, now):
+        if not session.handle_midi(msg, now):
+            transport.handle_midi(msg, now)
 
     midi = None
     if not args.no_midi:
         try:
-            midi = MidiEngine(cfg.midi).start()
-            engine.pad_listeners.append(midi.handle_pad_event)
+            midi = MidiEngine(cfg.midi, input_names=cfg.clock.input_names, on_input=on_midi_input).start()
         except Exception as exc:  # e.g. bad backend name: run without MIDI rather than not at all
             log.error("MIDI disabled: %s", exc)
             midi = None
+
+    try:
+        controller = Controller(cfg, midi or NullMidi(), transport, session)
+    except ValueError as exc:
+        log.error("Controller configuration error: %s", exc)
+        tracker.close()
+        if midi:
+            midi.stop()
+        return 1
+
+    camera = Camera(cfg.camera)
+    processor = LandmarkProcessor(cfg.tracking, cfg.smoothing, cfg.interaction)
+    gestures = GestureRecognizer(cfg.interaction)
+    engine = Engine(camera, tracker, processor, gestures, controller)
 
     # Only the subsystems we need: skipping audio avoids driver delays and
     # keeps the audio device free for Ableton.
     pygame.display.init()
     pygame.font.init()
     exit_code = 0
+    mode_keys = {pygame.K_1: "session", pygame.K_2: "drum", pygame.K_3: "note", pygame.K_4: "strips"}
+    arrows = {pygame.K_LEFT: (-1, 0), pygame.K_RIGHT: (1, 0), pygame.K_UP: (0, -1), pygame.K_DOWN: (0, 1)}
     try:
         renderer = Renderer(cfg.ui, cfg.interaction, cfg.controller)
+        transport.start()
         camera.start()
         engine.start()
         clock = pygame.time.Clock()
@@ -173,36 +190,62 @@ def main(argv=None) -> int:
                 if event.type == pygame.QUIT:
                     running = False
                 elif event.type == pygame.KEYDOWN:
-                    if event.key in (pygame.K_ESCAPE, pygame.K_q):
+                    k, shift = event.key, bool(event.mod & pygame.KMOD_SHIFT)
+                    mode = controller.mode.name
+                    if k in (pygame.K_ESCAPE, pygame.K_q):
                         running = False
-                    elif event.key == pygame.K_c:
+                    elif k == pygame.K_TAB:
+                        controller.next_mode()
+                    elif k in mode_keys:
+                        controller.set_mode(mode_keys[k])
+                    elif k in arrows:
+                        controller.arrow(*arrows[k], page=shift)
+                    elif k == pygame.K_SPACE:
+                        controller.session_command(session_protocol.PLAY_TOGGLE)
+                    elif k == pygame.K_s and mode == "note":
+                        controller.modes["note"].change(next_scale=True)
+                    elif k == pygame.K_k and mode == "note":
+                        controller.modes["note"].change(toggle_layout=True)
+                    elif k == pygame.K_b and mode == "drum":
+                        log.info("Drum launch quantize: %s", controller.modes["drum"].cycle_quantize())
+                    elif k == pygame.K_t and mode == "drum":
+                        log.info("Drum latch: %s", controller.modes["drum"].toggle_latch())
+                    elif k in (pygame.K_PLUS, pygame.K_EQUALS, pygame.K_KP_PLUS):
+                        transport.set_bpm(transport.internal_bpm + (10 if shift else 1))
+                    elif k in (pygame.K_MINUS, pygame.K_KP_MINUS):
+                        transport.set_bpm(transport.internal_bpm - (10 if shift else 1))
+                    elif k == pygame.K_c:
                         renderer.view.show_camera = not renderer.view.show_camera
-                    elif event.key == pygame.K_l:
+                    elif k == pygame.K_l:
                         renderer.view.show_landmarks = not renderer.view.show_landmarks
-                    elif event.key == pygame.K_d:
+                    elif k == pygame.K_d:
                         renderer.view.show_debug = not renderer.view.show_debug
-                    elif event.key == pygame.K_f:
+                    elif k == pygame.K_f:
                         renderer.toggle_fullscreen()
-                    elif event.key == pygame.K_m and midi:
+                    elif k == pygame.K_m and midi:
                         log.info("MIDI output: %s", midi.next_port() or "none available")
-                    elif event.key == pygame.K_p and midi:
-                        engine.mouse_release()
-                        midi.panic()
-                        log.info("MIDI panic: all notes off")
-                    elif event.key == pygame.K_h:
+                    elif k == pygame.K_p:
+                        controller.panic()
+                        log.info("Panic: all notes off")
+                    elif k == pygame.K_h:
                         # The engine reads this flag on every frame; the
                         # per-hand vote settles on the new label within ~5 frames.
                         cfg.tracking.swap_handedness = not cfg.tracking.swap_handedness
                         log.info("Handedness swap %s (set tracking.swap_handedness in config.json to keep it)",
                                  "on" if cfg.tracking.swap_handedness else "off")
                 elif event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
-                    idx = renderer.pad_at_pixel(event.pos)
-                    if idx is not None:
-                        engine.mouse_press(idx)
+                    pos = renderer.surface_at_pixel(event.pos)
+                    if pos is not None:
+                        controller.hover("mouse", pos)
+                        controller.press("mouse", pos)
+                elif event.type == pygame.MOUSEMOTION and event.buttons[0]:
+                    pos = renderer.surface_at_pixel(event.pos)
+                    if pos is not None:
+                        controller.drag("mouse", pos)
                 elif event.type == pygame.MOUSEBUTTONUP and event.button == 1:
-                    engine.mouse_release()
+                    controller.release("mouse")
             midi_status = midi.status_text() if midi else ("off", "MIDI OFF")
-            renderer.draw(engine.snapshot(), engine.pad_views(), midi_status)
+            renderer.draw(engine.snapshot(), controller.view(), midi_status)
             clock.tick(cfg.ui.max_fps)
             renderer.render_fps = clock.get_fps()
     except KeyboardInterrupt:
@@ -211,13 +254,14 @@ def main(argv=None) -> int:
         log.exception("Fatal error")
         exit_code = 1
     finally:
-        # Order matters: stop the engine (no new notes), release every held
-        # pad and silence MIDI, then the camera, the model and the window.
+        # Order matters: stop new input (engine, clock), silence every note,
+        # close MIDI, then the camera, the model and the window.
         t0 = time.perf_counter()
-        engine.stop()
-        engine.release_everything()  # every held pad gets its Note Off
+        engine.stop()  # also ends any pinch still held
+        transport.stop()
+        controller.panic()  # Note Off for held/latched pads + All Notes Off
         if midi:
-            midi.stop()  # then All Notes Off on every used channel, close the port
+            midi.stop()
         camera.stop()
         tracker.close()
         pygame.quit()

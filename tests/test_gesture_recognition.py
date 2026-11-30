@@ -103,3 +103,21 @@ def test_classify_pose():
     assert classify_pose(hand(0.8, 0, ext=point), 0.28) == "point"
     fist = {f: False for f in FINGERS}
     assert classify_pose(hand(0.8, 0, ext=fist), 0.28) == "fist"
+
+
+def test_two_finger_hold_switches_mode_once():
+    v = {"thumb": False, "index": True, "middle": True, "ring": False, "pinky": False}
+    g = GestureRecognizer(CFG)
+    events = []
+    for i in range(40):  # 1.3 s of holding the V
+        events += g.update([hand(0.8, i / 30, age=i + 1, ext=v)], i / 30)
+    assert kinds(events) == [GestureType.MODE_SWITCH]
+
+
+def test_two_finger_short_flash_does_not_switch():
+    v = {"thumb": False, "index": True, "middle": True, "ring": False, "pinky": False}
+    g = GestureRecognizer(CFG)
+    events = []
+    for i in range(6):  # 0.2 s
+        events += g.update([hand(0.8, i / 30, age=i + 1, ext=v)], i / 30)
+    assert events == []

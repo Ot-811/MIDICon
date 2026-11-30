@@ -49,11 +49,11 @@ def main() -> int:
         print("Available outputs:", midi.available or "none")
         midi.stop()
         return 1
-    ch = cfg.midi.pad_channel - 1
-    print(f"Sending to '{midi.port_name}' on channel {cfg.midi.pad_channel} ({midi.backend} backend)")
+    ch = cfg.drum.channel - 1
+    print(f"Sending to {midi.port_name!r} on channel {cfg.drum.channel} ({midi.backend} backend)")
     try:
-        base = cfg.controller.base_note
-        n = cfg.controller.rows * cfg.controller.cols
+        base = cfg.drum.base_note
+        n = 16  # the first 16 Drum Rack pads (C1-D#2)
         print(f"1/2  Pad notes {base}-{base + n - 1}, one by one")
         for note in range(base, base + n):
             midi.note_on(ch, note, 100)

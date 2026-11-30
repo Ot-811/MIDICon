@@ -158,6 +158,25 @@ Extra details:
 
 ---
 
+## 5b. Ableton Session View control (added in Phase 4)
+
+Controlling Session View is the primary use, so AirPad ships its own **Ableton control-surface script**
+(`ableton/AirPad/`, plain Live API, no framework):
+
+```
+AirPad ──"AirPad" port, ch 16 notes──▶ AirPad script in Live ──▶ clip_slot.fire() / clip.stop() / scene.fire() / stop / move box
+AirPad ◀──"AirPad Return" port────────  script: slot state + clip colour (note + 3 CCs per pad, polled every 100 ms, diffed)
+                                         Live:  MIDI clock, Start/Stop, Song Position (Sync on)
+```
+
+* Clip launches go through Live's own **Global Launch Quantization**, so clips (and loops) start on the next bar
+  exactly as with hardware controllers, and follow Live's tempo and follow actions.
+* The script draws the red **session box** (`set_session_highlight`) and moves it on command; AirPad shows an 8×8 clip
+  grid plus a scene-launch column, a track-stop row and stop-all (a 9×9 surface).
+* Feedback is plain notes/CCs (no SysEx) so it passes through loopMIDI and both MIDI backends unchanged.
+* Drum mode's bar-quantized loop launching uses the same return port: AirPad follows Live's MIDI clock (24 PPQN) and
+  fires queued pads on the tick that starts a bar; without the clock it runs an internal drift-free clock.
+
 ## 6. Roadmap
 
 | Phase | Deliverable | You verify on your machine |
@@ -165,7 +184,7 @@ Extra details:
 | **1. Hand tracking** ✓ | Camera thread, MediaPipe tracker, smoothing, hand features, instrument-style view, self-check tool, tests | Both hands tracked smoothly; measured fps and latency numbers |
 | **2. Pad grid** ✓ | 4 × 4 grid, cursor → pad mapping, pinch state machine, hover + hit feedback | Pinch triggers exactly one hit per pinch, on the intended pad |
 | **3. MIDI** ✓ | MIDI engine, port selection, Note On/Off, stuck-note safety, loopMIDI setup | A Drum Rack in Ableton plays from pinches; no stuck notes on exit or hand loss |
-| **4. Full controller** | 8 × 8 RGB grid, 8 touch strips (CC), Drum + Note modes, scales/octaves, two-finger mode switch, mapping JSON | Play a melody in a scale; strips move mapped Ableton parameters |
+| **4. Full controller** ✓ | 8 × 8 RGB grid, 8 touch strips (CC), Drum + Note modes, scales/octaves, two-finger mode switch, mapping JSON | Play a melody in a scale; strips move mapped Ableton parameters |
 | **5. Step sequencer** | 8 × 8 step grid, clock thread, tempo, play/stop/clear, playhead | Program a beat that stays in time against Ableton's metronome |
 | **6. Advanced interaction** | Two-hand roles, velocity, virtual knobs (circular), open-palm release, calibration routine | Dynamics and knobs feel controllable; calibration improves accuracy |
 | **7. Optimisation & polish** | Latency profiling, adaptive thresholds, UI polish, settings panel, end-to-end checklist | A full performance session in Ableton |
